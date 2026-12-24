@@ -1,0 +1,8 @@
+.DS_Store
+tmp/
+dist/
+build/
+target/
+.blood/
+*.log
+node_modules/
