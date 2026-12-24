@@ -1,0 +1,135 @@
+/// Unit tests for HTTP/1.1 parsing, constant-time token auth, and RFC 6455 WebSocket framing.
+namespace t3_relay.ws_tests
+
+fn make_masked_frame(fin: bool, opcode: u8, payload: [u8], mask: [u8; 4]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len + 14)
+    let b0: u8 = (if fin { 0x80 } else { 0 }) | (opcode & 0x0f)
+    out.push_byte(b0)
+    let len = payload.len
+    if len < 126 {
+        out.push_byte(0x80 | len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(len)
+    }
+    out.push_byte(mask[0])
+    out.push_byte(mask[1])
+    out.push_byte(mask[2])
+    out.push_byte(mask[3])
+    for i in 0..len {
+        let k = match i & 3 {
+            0 => mask[0],
+            1 => mask[1],
+            2 => mask[2],
+            _ => mask[3],
+        }
+        out.push_byte(payload[i] ^ k)
+    }
+    out
+}
+
+test "rfc6455 accept_key matches official spec vector" {
+    // RFC 6455 Section 1.3 example key -> expected Sec-WebSocket-Accept
+    let accept = t3_relay.ws.accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "http request parser handles upgrade, headers, normalized path, and percent-encoded token" {
+    let raw = "GET /ext/?foo=1&token=my%20secret%2Btok%2F1 HTTP/1.1\r\nHost: 127.0.0.1:9224\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: chrome-extension://abcdef\r\n\r\n"
+    match t3_relay.ws.parse_http_request(raw) {
+        .Complete { req, consumed } => {
+            assert consumed == raw.len()
+            assert req.method == "GET"
+            assert req.path == "/ext"
+            let tok = t3_relay.ws.query_param(req.query, "token")
+            assert tok is .Some(v) && v == "my secret+tok/1"
+            let key = t3_relay.ws.ws_upgrade_key(req)
+            assert key is .Some(k) && k == "dGhlIHNhbXBsZSBub25jZQ=="
+        },
+        _ => assert false,
+    }
+}
+
+test "constant-time token verification" {
+    assert t3_relay.ws.verify_token("s3cr3t-token", .Some("s3cr3t-token"))
+    assert !t3_relay.ws.verify_token("s3cr3t-token", .Some("s3cr3t-tokeN"))
+    assert !t3_relay.ws.verify_token("s3cr3t-token", .Some("short"))
+    assert !t3_relay.ws.verify_token("s3cr3t-token", .None)
+}
+
+test "ws decoder reassembles fragmented text with interleaved ping" {
+    let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+    let wire = std.bytes.Bytes.new()
+    let f1 = make_masked_frame(false, t3_relay.ws.OP_TEXT, "{\"t\":", mask)
+    let ping = make_masked_frame(true, t3_relay.ws.OP_PING, "hi", mask)
+    let f2 = make_masked_frame(true, t3_relay.ws.OP_CONT, "\"ping\"}", mask)
+    wire.push_bytes(f1)
+    wire.push_bytes(ping)
+    wire.push_bytes(f2)
+
+    let dec = t3_relay.ws.WsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (consumed, ok) = dec.feed(wire.view_of(), t3_relay.ws.MAX_PAYLOAD_BYTES, mut events)
+    assert ok
+    assert consumed == wire.len()
+    assert events.len() == 2
+    assert events[0] is .Ping { .. }
+    match events[1] {
+        .Text { text } => assert text == r#"{"t":"ping"}"#,
+        _ => assert false,
+    }
+}
+
+test "ws decoder rejects unmasked client frame per RFC 6455" {
+    let out = std.bytes.Bytes.new()
+    t3_relay.ws.encode_text_frame(mut out, "hello")
+    let dec = t3_relay.ws.WsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (_, ok) = dec.feed(out.view_of(), t3_relay.ws.MAX_PAYLOAD_BYTES, mut events)
+    assert !ok
+}
+
+test "ws decoder handles 16-bit extended payload length (> 125 bytes)" {
+    let body = std.bytes.Bytes.with_capacity(300)
+    for _ in 0..300 { body.push_byte('A') }
+    let mask: [u8; 4] = [0x11, 0x22, 0x33, 0x44]
+    let frame = make_masked_frame(true, t3_relay.ws.OP_TEXT, body.view_of(), mask)
+    let dec = t3_relay.ws.WsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (consumed, ok) = dec.feed(frame.view_of(), t3_relay.ws.MAX_PAYLOAD_BYTES, mut events)
+    assert ok
+    assert consumed == frame.len()
+    assert events.len() == 1
+    match events[0] {
+        .Text { text } => assert text.len() == 300,
+        _ => assert false,
+    }
+}
+
+test "ws decoder handles 64-bit extended payload length (> 65535 bytes for screenshots)" {
+    let size: u64 = 70_000
+    let body = std.bytes.Bytes.with_capacity(size)
+    for i in 0..size {
+        let ch: u8 = 'a' + (i % 26).to_u8()
+        body.push_byte(ch)
+    }
+    let mask: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+    let frame = make_masked_frame(true, t3_relay.ws.OP_TEXT, body.view_of(), mask)
+    let dec = t3_relay.ws.WsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (consumed, ok) = dec.feed(frame.view_of(), t3_relay.ws.MAX_PAYLOAD_BYTES, mut events)
+    assert ok
+    assert consumed == frame.len()
+    assert events.len() == 1
+    match events[0] {
+        .Text { text } => {
+            assert text.len() == size
+            assert text.byte(0) == 'a'
+            assert text.byte(69_999) == 'a' + (69_999u64 % 26).to_u8()
+        },
+        _ => assert false,
+    }
+}

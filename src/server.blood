@@ -1,0 +1,914 @@
+/// Non-blocking single-threaded HTTP/1.1 + WebSocket relay server on `std.sys.Poll`.
+///
+/// Binds strictly to loopback (`127.0.0.1:<port>`):
+/// - `GET /json/version` -> 200 with `webSocketDebuggerUrl` once extension is ready, 503 before that.
+/// - `GET /json` / `GET /json/list` -> 200 JSON array of eligible page targets.
+/// - `GET /health` -> 200 JSON health status (`ok`, `ready`, `tabs`).
+/// - `WS /cdp` -> downstream CDP clients (rejects any `Origin` header with 403).
+/// - `WS /ext` -> Chrome/Helium MV3 extension (requires absent or `chrome-extension://` Origin;
+///   constant-time `?token=` check when `--token` is set).
+namespace t3_relay.server
+
+pub const DEFAULT_PORT: u16 = 9224
+pub const WS_KEEPALIVE_MS: u64 = 30_000
+pub const POLL_TICK_NS: u64 = 250_000_000
+pub const LISTENER_TOKEN: u64 = 9_223_372_036_854_775_808
+pub const SIGNAL_TOKEN: u64 = 9_223_372_036_854_775_809
+
+/// Configuration for the relay server.
+pub struct ServerConfig {
+    pub port: u16,
+    pub token: Option<str>,
+    pub group: Option<t3_relay.protocol.GroupConfig>,
+    pub verbose: bool,
+}
+
+/// Probe result from `GET /json/version` on a loopback relay.
+pub enum ProbeStatus {
+    Ready { body: str }
+    WaitingForExtension
+    NotRelay { status: u16 }
+    Unreachable
+}
+
+@derive(Copy)
+priv enum ConnMode {
+    Http
+    WsExt
+    WsCdp { conn_id: u64 }
+}
+
+struct ClientConn {
+    socket_id: u64,
+    mode: ConnMode,
+    close_after_flush: bool,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    ws_dec: t3_relay.ws.WsDecoder,
+}
+
+fn ClientConn.new(socket_id: u64) -> ClientConn {
+    ClientConn {
+        socket_id,
+        mode: .Http,
+        close_after_flush: false,
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        ws_dec: t3_relay.ws.WsDecoder.new(),
+    }
+}
+
+struct Runtime {
+    port: u16,
+    token: Option<str>,
+    verbose: bool,
+    socket_seq: u64,
+    bridge: t3_relay.bridge.RelayBridge,
+    conns: Map<i32, ClientConn>,
+    ext_fd: Option<i32>,
+    cdp_fds: Map<u64, i32>,
+    announced_ready: bool,
+    last_ping_ms: u64,
+}
+
+@derive(Copy)
+priv enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+fn step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+fn write_stdout(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+fn log_verbose(verbose: bool, message: str) needs { std.sys.Stdio } {
+    if verbose {
+        std.sys.Stdio.eprintln("[t3-relay] $message")
+    }
+}
+
+fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn watch_token(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    raw: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+fn watch_client(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+fn read_some(fd: i32, mut into: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
+        if n == 0 { .Ended } else { .Moved { n } }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: IoStep = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+fn flush_conn(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    mut c: ClientConn,
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: IoStep = loop (at: u64 = 0) {
+        if at >= c.outbox.len() { break .Moved { n: at } }
+        match write_some(fd, c.outbox, at) {
+            .Moved { n } => continue(at + n),
+            .Blocked => break .Moved { n: at },
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved { n } => {
+            c.outbox.consume(n)
+            if c.outbox.is_empty() && c.close_after_flush {
+                return false
+            }
+            let interest = if !c.outbox.is_empty() {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            watch_client(mut poll, fd, interest)
+        },
+        _ => false,
+    }
+}
+
+fn hang_up(
+    mut rt: Runtime,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    ts_ms: u64,
+    mut actions: Vec<t3_relay.bridge.BridgeAction>,
+) needs { std.sys.Poll, std.sys.Net } {
+    if rt.conns.remove(fd) is .Some(c) {
+        match c.mode {
+            .WsExt => {
+                if rt.ext_fd is .Some(efd) {
+                    if efd == fd { rt.ext_fd = .None }
+                }
+                rt.bridge.ext_closed(c.socket_id, mut actions)
+            },
+            .WsCdp { conn_id } => {
+                let _ = rt.cdp_fds.remove(conn_id)
+                rt.bridge.cdp_closed(conn_id, ts_ms, mut actions)
+            },
+            .Http => (),
+        }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+priv fn queue_ws_text_for_fd(
+    mut rt: Runtime,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    text: str,
+    ts_ms: u64,
+    mut actions: Vec<t3_relay.bridge.BridgeAction>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(conn) = rt.conns.remove(fd) else { return }
+    let c = conn
+    t3_relay.ws.encode_text_frame(mut c.outbox, text)
+    let open = flush_conn(mut poll, fd, mut c)
+    if open {
+        rt.conns.insert(fd, move c)
+    } else {
+        rt.conns.insert(fd, move c)
+        hang_up(mut rt, mut poll, fd, ts_ms, mut actions)
+    }
+}
+
+priv fn queue_ws_ping_for_fd(
+    mut rt: Runtime,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    ts_ms: u64,
+    mut actions: Vec<t3_relay.bridge.BridgeAction>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(conn) = rt.conns.remove(fd) else { return }
+    let c = conn
+    t3_relay.ws.encode_ping_frame(mut c.outbox, "")
+    let open = flush_conn(mut poll, fd, mut c)
+    if open {
+        rt.conns.insert(fd, move c)
+    } else {
+        rt.conns.insert(fd, move c)
+        hang_up(mut rt, mut poll, fd, ts_ms, mut actions)
+    }
+}
+
+priv fn apply_actions(
+    mut rt: Runtime,
+    mut poll: std.sys.Poller,
+    ts_ms: u64,
+    mut actions: Vec<t3_relay.bridge.BridgeAction>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    // Drain iteratively because closing a socket can enqueue follow-up actions.
+    loop {
+        if actions.is_empty() { break }
+        let batch = std.mem.replace(mut actions, [])
+        for act in move batch {
+            match act {
+                .SendExt { text } => {
+                    if rt.ext_fd is .Some(efd) {
+                        queue_ws_text_for_fd(mut rt, mut poll, efd, text, ts_ms, mut actions)
+                    }
+                },
+                .CloseExt { socket_id } => {
+                    let target_fd: Option<i32> = find_fd_by_socket_id(rt, socket_id)
+                    if target_fd is .Some(tfd) {
+                        hang_up(mut rt, mut poll, tfd, ts_ms, mut actions)
+                    }
+                },
+                .SendCdp { conn_id, text } => {
+                    let fd_opt: Option<i32> = match rt.cdp_fds.get_view(conn_id) {
+                        .Some(fd) => .Some(fd.to_owned()),
+                        .None => .None,
+                    }
+                    if fd_opt is .Some(cfd) {
+                        queue_ws_text_for_fd(mut rt, mut poll, cfd, text, ts_ms, mut actions)
+                    }
+                },
+                .CloseCdp { conn_id } => {
+                    let fd_opt: Option<i32> = match rt.cdp_fds.get_view(conn_id) {
+                        .Some(fd) => .Some(fd.to_owned()),
+                        .None => .None,
+                    }
+                    if fd_opt is .Some(cfd) {
+                        hang_up(mut rt, mut poll, cfd, ts_ms, mut actions)
+                    }
+                },
+                .Log { message } => {
+                    log_verbose(rt.verbose, message)
+                },
+            }
+        }
+    }
+}
+
+fn find_fd_by_socket_id(rt: Runtime, socket_id: u64) -> Option<i32> {
+    for fd in rt.conns.keys_view() {
+        if rt.conns.get_view(fd) is .Some(c) {
+            if c.socket_id == socket_id { return .Some(fd) }
+        }
+    }
+    .None
+}
+
+fn handle_http(
+    mut rt: Runtime,
+    fd: i32,
+    mut c: ClientConn,
+    mut actions: Vec<t3_relay.bridge.BridgeAction>,
+) -> bool {
+    match t3_relay.ws.parse_http_request(c.inbox.view_of()) {
+        .Incomplete => true,
+        .TooLarge => {
+            t3_relay.ws.write_http_response(mut c.outbox, 431, "Request Header Fields Too Large", "text/plain", "Headers too large")
+            c.close_after_flush = true
+            true
+        },
+        .Malformed => {
+            t3_relay.ws.write_http_response(mut c.outbox, 400, "Bad Request", "text/plain", "Bad Request")
+            c.close_after_flush = true
+            true
+        },
+        .Complete { req, consumed } => {
+            c.inbox.consume(consumed)
+            if req.path == "/cdp" {
+                // Reject any Origin header so web pages cannot drive the relay.
+                if req.headers.contains("origin") {
+                    t3_relay.ws.write_http_response(mut c.outbox, 403, "Forbidden", "text/plain", "Forbidden")
+                    c.close_after_flush = true
+                    return true
+                }
+                let .Some(key) = t3_relay.ws.ws_upgrade_key(req) else {
+                    t3_relay.ws.write_http_response(mut c.outbox, 426, "Upgrade Required", "text/plain", "websocket upgrade required")
+                    c.close_after_flush = true
+                    return true
+                }
+                t3_relay.ws.write_ws_upgrade_response(mut c.outbox, key)
+                let conn_id = rt.bridge.cdp_connected(mut actions)
+                c.mode = .WsCdp { conn_id }
+                rt.cdp_fds.insert(conn_id, fd)
+                return true
+            }
+            if req.path == "/ext" {
+                if req.headers.get_view("origin") is .Some(origin) {
+                    if !origin.is_empty() && !origin.starts_with("chrome-extension://") {
+                        t3_relay.ws.write_http_response(mut c.outbox, 403, "Forbidden", "text/plain", "Forbidden")
+                        c.close_after_flush = true
+                        return true
+                    }
+                }
+                if rt.token is .Some(expected) {
+                    let presented = t3_relay.ws.query_param(req.query, "token")
+                    if !t3_relay.ws.verify_token(expected, presented) {
+                        t3_relay.ws.write_http_response(mut c.outbox, 401, "Unauthorized", "text/plain", "Unauthorized")
+                        c.close_after_flush = true
+                        return true
+                    }
+                }
+                let .Some(key) = t3_relay.ws.ws_upgrade_key(req) else {
+                    t3_relay.ws.write_http_response(mut c.outbox, 426, "Upgrade Required", "text/plain", "websocket upgrade required")
+                    c.close_after_flush = true
+                    return true
+                }
+                t3_relay.ws.write_ws_upgrade_response(mut c.outbox, key)
+                c.mode = .WsExt
+                rt.ext_fd = .Some(fd)
+                rt.bridge.ext_connected(c.socket_id, mut actions)
+                return true
+            }
+            if req.method != "GET" {
+                t3_relay.ws.write_http_response(mut c.outbox, 405, "Method Not Allowed", "text/plain", "Method not allowed")
+                c.close_after_flush = true
+                return true
+            }
+            if req.path == "/json/version" {
+                if !rt.bridge.ready() {
+                    t3_relay.ws.write_http_response(
+                        mut c.outbox,
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        r#"{"error":"relay extension is not connected"}"#,
+                    )
+                } else {
+                    let body = rt.bridge.version_json("ws://127.0.0.1:${rt.port}/cdp")
+                    t3_relay.ws.write_http_response(mut c.outbox, 200, "OK", "application/json", body)
+                }
+                c.close_after_flush = true
+                return true
+            }
+            if req.path == "/json" || req.path == "/json/list" {
+                let body = rt.bridge.list_targets_json()
+                t3_relay.ws.write_http_response(mut c.outbox, 200, "OK", "application/json", body)
+                c.close_after_flush = true
+                return true
+            }
+            if req.path == "/health" {
+                let r = if rt.bridge.ready() { "true" } else { "false" }
+                let tabs = rt.bridge.eligible_tab_count()
+                let body = r#"{"ok":true,"server":"t3-relay","version":"0.1.0","ready":"#
+                let full = "$body$r,\"tabs\":$tabs}"
+                t3_relay.ws.write_http_response(mut c.outbox, 200, "OK", "application/json", full)
+                c.close_after_flush = true
+                return true
+            }
+            t3_relay.ws.write_http_response(mut c.outbox, 404, "Not Found", "text/plain", "Not found")
+            c.close_after_flush = true
+            true
+        },
+    }
+}
+
+fn handle_ws_frames(
+    mut rt: Runtime,
+    mut c: ClientConn,
+    ts_ms: u64,
+    mut actions: Vec<t3_relay.bridge.BridgeAction>,
+) -> bool {
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (consumed, ok) = c.ws_dec.feed(c.inbox.view_of(), t3_relay.ws.MAX_PAYLOAD_BYTES, mut events)
+    if consumed > 0 {
+        c.inbox.consume(consumed)
+    }
+    if !ok {
+        t3_relay.ws.encode_close_frame(mut c.outbox, 1002)
+        c.close_after_flush = true
+        return true
+    }
+    for ev in move events {
+        match ev {
+            .Ping { payload } => {
+                t3_relay.ws.encode_pong_frame(mut c.outbox, payload)
+            },
+            .Pong { .. } => (),
+            .Close { code } => {
+                t3_relay.ws.encode_close_frame(mut c.outbox, code)
+                c.close_after_flush = true
+                return true
+            },
+            .Text { text } => {
+                match c.mode {
+                    .WsExt => rt.bridge.ext_message(c.socket_id, text, ts_ms, mut actions),
+                    .WsCdp { conn_id } => rt.bridge.cdp_message(conn_id, text, ts_ms, mut actions),
+                    .Http => (),
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn on_client_event(
+    mut rt: Runtime,
+    mut poll: std.sys.Poller,
+    fd: i32,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+    ts_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    if !rt.conns.contains(fd) { return }
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    if dead {
+        hang_up(mut rt, mut poll, fd, ts_ms, mut actions)
+        apply_actions(mut rt, mut poll, ts_ms, mut actions)
+        return
+    }
+    let .Some(conn) = rt.conns.remove(fd) else { return }
+    let c = conn
+    let keep_open = true
+    if writable && !c.outbox.is_empty() {
+        keep_open = flush_conn(mut poll, fd, mut c)
+    }
+    if keep_open && readable && !c.close_after_flush {
+        keep_open = match read_some(fd, mut c.inbox) {
+            .Moved { .. } => {
+                let ok1 = match c.mode {
+                    .Http => handle_http(mut rt, fd, mut c, mut actions),
+                    .WsExt | .WsCdp { .. } => handle_ws_frames(mut rt, mut c, ts_ms, mut actions),
+                }
+                let ok2 = if ok1 && !(c.mode is .Http) && !c.inbox.is_empty() && !c.close_after_flush {
+                    // Process any pipelined WS frames delivered in the same read as the HTTP upgrade.
+                    handle_ws_frames(mut rt, mut c, ts_ms, mut actions)
+                } else {
+                    ok1
+                }
+                if ok2 {
+                    flush_conn(mut poll, fd, mut c)
+                } else {
+                    false
+                }
+            },
+            .Blocked => {
+                let interest = if !c.outbox.is_empty() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                watch_client(mut poll, fd, interest)
+            },
+            .Ended | .Failed => false,
+        }
+    }
+    if keep_open {
+        rt.conns.insert(fd, move c)
+    } else {
+        rt.conns.insert(fd, move c)
+        hang_up(mut rt, mut poll, fd, ts_ms, mut actions)
+    }
+    apply_actions(mut rt, mut poll, ts_ms, mut actions)
+}
+
+fn accept_all(
+    mut rt: Runtime,
+    mut poll: std.sys.Poller,
+    listener: i32,
+) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if watch_client(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    rt.socket_seq += 1
+                    rt.conns.insert(fd, ClientConn.new(rt.socket_seq))
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+fn housekeep(
+    mut rt: Runtime,
+    mut poll: std.sys.Poller,
+    ts_ms: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    rt.bridge.tick(ts_ms, mut actions)
+    apply_actions(mut rt, mut poll, ts_ms, mut actions)
+
+    // Keepalive WS pings every 30s so idle Puppeteer/extension sockets stay fresh.
+    if ts_ms >= rt.last_ping_ms + WS_KEEPALIVE_MS {
+        rt.last_ping_ms = ts_ms
+        let ws_fds: Vec<i32> = []
+        for fd in rt.conns.keys_view() {
+            if rt.conns.get_view(fd) is .Some(c) {
+                if !(c.mode is .Http) && !c.close_after_flush {
+                    ws_fds.push(fd)
+                }
+            }
+        }
+        let ping_actions: Vec<t3_relay.bridge.BridgeAction> = []
+        for fd in ws_fds {
+            queue_ws_ping_for_fd(mut rt, mut poll, fd, ts_ms, mut ping_actions)
+        }
+        apply_actions(mut rt, mut poll, ts_ms, mut ping_actions)
+    }
+
+    let is_ready = rt.bridge.ready()
+    if is_ready && !rt.announced_ready {
+        rt.announced_ready = true
+        write_stdout("Extension connected. CDP clients can now drive your browser tabs.\n")
+    } else if !is_ready && rt.announced_ready {
+        rt.announced_ready = false
+        write_stdout("Extension disconnected; waiting for it to reconnect...\n")
+    }
+}
+
+fn is_addr_in_use(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other(code) => code == std.os.EADDRINUSE,
+        _ => false,
+    }
+}
+
+/// Directory holding t3-relay state files (PID files, default extension install dir).
+pub fn state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) if !home.is_empty() => std.path.join(home, ".t3-relay"),
+        _ => ".t3-relay",
+    }
+}
+
+/// Path to the per-port PID file (`~/.t3-relay/relay-<port>.pid`).
+pub fn pid_file_path(port: u16) -> str needs { std.sys.Env } {
+    std.path.join(state_dir(), "relay-$port.pid")
+}
+
+priv fn write_pid_file(port: u16) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = state_dir()
+    let path = pid_file_path(port)
+    let pid = std.sys.Process.pid()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    std.sys.write_text(path, "$pid\n") ?? ()
+}
+
+priv fn remove_pid_file(port: u16) needs { std.sys.Env, std.sys.Fs } {
+    let path = pid_file_path(port)
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// Runs the relay server on `127.0.0.1:<cfg.port>` until SIGINT/SIGTERM.
+/// Returns exit status `0` on clean shutdown or adoption of an already-running relay, `1` on bind/runtime error.
+pub fn serve(cfg: ServerConfig) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    // Prevent broken TCP peers from terminating the server via SIGPIPE.
+    std.sys.Process.ignore_sigpipe()
+
+    let addr = std.sys.SocketAddr.localhost(cfg.port)
+    let listener_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+    let listener = match listener_res {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            if is_addr_in_use(err) {
+                match probe_relay(cfg.port) {
+                    .Ready { .. } | .WaitingForExtension => {
+                        write_stdout("t3-relay already running on http://127.0.0.1:${cfg.port}; nothing to do.\n")
+                        return 0
+                    },
+                    _ => {
+                        std.sys.Stdio.eprintln("t3-relay: port ${cfg.port} is already in use by another process (not t3-relay); stop it or use -p <port>")
+                        return 1
+                    },
+                }
+            }
+            std.sys.Stdio.eprintln("t3-relay: failed to listen on 127.0.0.1:${cfg.port}: ${err.kind}")
+            return 1
+        },
+    }
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let listener_fd = std.os.into_raw(move listener)
+    if !nb_ok {
+        close_fd(listener_fd)
+        std.sys.Stdio.eprintln("t3-relay: failed to set listener non-blocking")
+        return 1
+    }
+
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poll = match poll_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            close_fd(listener_fd)
+            std.sys.Stdio.eprintln("t3-relay: failed to open poller: ${err.kind}")
+            return 1
+        },
+    }
+    if !watch_token(mut poll, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_fd(listener_fd)
+        std.sys.Stdio.eprintln("t3-relay: failed to register listener in poller")
+        return 1
+    }
+
+    let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int, .Term])
+    let signals = match sig_res {
+        .Ok(w) => w,
+        .Err(err) => {
+            std.sys.Poll.close(mut poll) ?? ()
+            close_fd(listener_fd)
+            std.sys.Stdio.eprintln("t3-relay: failed to watch signals: ${err.kind}")
+            return 1
+        },
+    }
+    if std.sys.Signals.poll_fd(signals) is .Some(sfd) {
+        std.sys.Poll.register_fd(mut poll, sfd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable)) ?? ()
+    }
+
+    write_pid_file(cfg.port)
+
+    let start_ms = now_ms()
+    let rt = Runtime {
+        port: cfg.port,
+        token: cfg.token.clone(),
+        verbose: cfg.verbose,
+        socket_seq: 0,
+        bridge: t3_relay.bridge.RelayBridge.new(cfg.group),
+        conns: Map.new(),
+        ext_fd: .None,
+        cdp_fds: Map.new(),
+        announced_ready: false,
+        last_ping_ms: start_ms,
+    }
+
+    let token_hint = if cfg.token.is_some() { "?token=***" } else { "" }
+    write_stdout("t3-relay listening on http://127.0.0.1:${cfg.port}\n")
+    write_stdout("  extension endpoint  ws://127.0.0.1:${cfg.port}/ext$token_hint\n")
+    write_stdout("  cdp endpoint        ws://127.0.0.1:${cfg.port}/cdp\n")
+    write_stdout("Waiting for the T3 Browser Relay extension to connect (`t3-relay install`)...\n")
+
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    loop {
+        let sig: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(signals)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if sig.is_some() { break }
+
+        let wait_ok: bool = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(POLL_TICK_NS))?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind.is_interrupted() { true } else { false }
+            },
+        }
+        if !wait_ok { break }
+
+        let ts_ms = now_ms()
+        let stop_requested = for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == SIGNAL_TOKEN {
+                break true
+            } else if ev.token.raw == LISTENER_TOKEN {
+                accept_all(mut rt, mut poll, listener_fd)
+            } else {
+                let cfd = (ev.token.raw - 1).to_i32()
+                on_client_event(mut rt, mut poll, cfd, ev.readable, ev.writable, ev.hangup || ev.error, ts_ms)
+            }
+        } else {
+            false
+        }
+        if stop_requested { break }
+        housekeep(mut rt, mut poll, ts_ms)
+    }
+
+    // Graceful teardown: close all client sockets, poller, signal watcher, listener, and PID file.
+    let open_fds: Vec<i32> = []
+    for fd in rt.conns.keys_view() { open_fds.push(fd) }
+    for fd in open_fds {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+    signals.close() ?? ()
+    std.sys.Poll.close(mut poll) ?? ()
+    close_fd(listener_fd)
+    remove_pid_file(cfg.port)
+    0
+}
+
+/// Outcome of `stop_relay`.
+pub enum StopResult {
+    Stopped { pid: u64 }
+    NotRunning
+    NoPidFile
+    Failed { message: str }
+}
+
+/// Stops a running relay on `127.0.0.1:<port>` by verifying the loopback probe
+/// first and then sending `SIGTERM` to the recorded PID.
+pub fn stop_relay(port: u16) -> StopResult needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let running = match probe_relay(port) {
+        .Ready { .. } | .WaitingForExtension => true,
+        _ => false,
+    }
+    let path = pid_file_path(port)
+    if !running {
+        remove_pid_file(port)
+        return .NotRunning
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .NoPidFile,
+        std.Malformed { .. } => return .Failed { message: "corrupt PID file at $path" },
+    }
+    let pid = try {
+        std.num.parse_u64(text.trim())?
+    } catch {
+        std.Malformed { .. } => return .Failed { message: "invalid PID in $path" },
+        std.Overflow {} => return .Failed { message: "invalid PID in $path" },
+    }
+    if pid == 0 {
+        return .Failed { message: "invalid PID 0 in $path" }
+    }
+    let killed: bool = try {
+        std.sys.Process.kill(pid, std.sys.Signal.Term.number())?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !killed {
+        return .Failed { message: "could not signal PID $pid" }
+    }
+    // Wait up to 3 seconds for the relay port to stop answering.
+    let deadline = now_ms() + 3_000
+    loop {
+        match probe_relay(port) {
+            .Unreachable => {
+                remove_pid_file(port)
+                return .Stopped { pid }
+            },
+            _ => (),
+        }
+        if now_ms() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .Failed { message: "relay PID $pid did not exit within 3s" }
+}
+
+// ---- Loopback HTTP probe client ---------------------------------------------
+
+/// Performs a short-timeout loopback `GET <path>` against `127.0.0.1:<port>`.
+pub fn probe_http_get(port: u16, path: str) -> Option<(u16, str)> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec { sec: 1, nsec: 500_000_000 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let req = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    let sent_ok: bool = try {
+        std.sys.Net.send(fd, req)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sent_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 || buf.len() >= 1_048_576 { break }
+    }
+    std.sys.Net.close_quiet(move fd)
+    let raw = try { buf.into_str()? } catch { std.Malformed { .. } => return .None }
+    let split = try {
+        raw.split_once("\r\n\r\n")?
+    } catch {
+        std.NotFound {} => return .None,
+    }
+    let head_lines = split.before.split("\r\n")
+    if head_lines.is_empty() { return .None }
+    let status_parts = head_lines[0].split(" ")
+    if status_parts.len() < 2 { return .None }
+    let status = try {
+        std.num.parse_u64(status_parts[1])?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    .Some((status.to_u16(), split.after.clone()))
+}
+
+/// Probes `http://127.0.0.1:<port>/health` (and `/json/version`) to verify
+/// whether a `t3-relay` server (specifically, not another CDP/omp server) is serving.
+pub fn probe_relay(port: u16) -> ProbeStatus needs { std.sys.Net } {
+    let .Some(health) = probe_http_get(port, "/health") else {
+        return .Unreachable
+    }
+    if health.0 != 200 {
+        return .NotRelay { status: health.0 }
+    }
+    let is_t3: bool = try {
+        std.json.Cursor.new(health.1).str_or("server", "")? == "t3-relay"
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !is_t3 {
+        return .NotRelay { status: health.0 }
+    }
+    let .Some(ver) = probe_http_get(port, "/json/version") else {
+        return .WaitingForExtension
+    }
+    if ver.0 == 200 {
+        return .Ready { body: ver.1 }
+    }
+    if ver.0 == 503 {
+        return .WaitingForExtension
+    }
+    .NotRelay { status: ver.0 }
+}

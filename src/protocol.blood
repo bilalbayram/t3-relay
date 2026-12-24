@@ -1,0 +1,550 @@
+/// Wire protocol types and lossless JSON codecs for t3-relay.
+///
+/// Handles both legs of the relay:
+/// - Extension <-> Relay (`WS /ext`): hello, rpc, rpcResult, cdpEvent, detached,
+///   tabCreated, tabUpdated, tabRemoved, ping, pong.
+/// - Downstream CDP Client <-> Relay (`WS /cdp`): CDP JSON-RPC commands, replies,
+///   errors, and events with raw JSON passthrough for arbitrary `params`/`result`.
+namespace t3_relay.protocol
+
+/// Minimal view of a Chrome/Helium tab shared between extension and relay.
+pub struct TabSnapshot {
+    pub tab_id: i64,
+    pub url: str,
+    pub title: str,
+    pub active: bool,
+    pub window_id: i64,
+    pub pinned: bool,
+    pub group_id: i64,
+}
+
+/// Target descriptor emitted in `Target.*` CDP events and responses.
+pub struct TargetInfo {
+    pub target_id: str,
+    pub target_type: str,
+    pub title: str,
+    pub url: str,
+    pub attached: bool,
+    pub can_access_opener: bool,
+}
+
+/// Appearance of the per-window Chrome/Helium tab group for claimed tabs.
+pub struct GroupConfig {
+    pub title: str,
+    pub color: str,
+}
+
+/// Parsed message received from the MV3 extension (`WS /ext`).
+pub enum ExtMessage {
+    Hello {
+        user_agent: str,
+        browser_version: str,
+        tabs: Vec<TabSnapshot>,
+        attached_tab_ids: Vec<i64>,
+    }
+    RpcResult {
+        id: u64,
+        ok: bool,
+        result_raw: Option<str>,
+        error: Option<str>,
+    }
+    CdpEvent {
+        tab_id: i64,
+        session_id: Option<str>,
+        method: str,
+        params_raw: Option<str>,
+    }
+    Detached {
+        tab_id: i64,
+        reason: str,
+    }
+    TabCreated { tab: TabSnapshot }
+    TabUpdated { tab: TabSnapshot }
+    TabRemoved { tab_id: i64 }
+    Ping
+}
+
+/// Parsed CDP command received from a downstream client (`WS /cdp`).
+pub struct CdpCommand {
+    pub id: i64,
+    pub method: str,
+    pub session_id: Option<str>,
+    pub params_raw: Option<str>,
+}
+
+/// Parsed `{ "targetId": ... }` / `{ "sessionId": ... }` / `{ "url": ... }` helper.
+pub fn raw_opt_str(raw: Option<str>, key: str) -> Option<str> {
+    let .Some(text) = raw else { return .None }
+    let c = std.json.Cursor.new(text)
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// Parsed optional boolean field from a raw JSON object string.
+pub fn raw_opt_bool(raw: Option<str>, key: str) -> Option<bool> {
+    let .Some(text) = raw else { return .None }
+    let c = std.json.Cursor.new(text)
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+/// Parses a `TabSnapshot` JSON object at `cursor`.
+pub fn parse_tab_snapshot(c: std.json.Cursor) -> TabSnapshot fails { std.json.Bad } {
+    let tab_id = c.field("tabId")?.as_i64()?
+    let url = c.str_or("url", "")?
+    let title = c.str_or("title", "")?
+    let active = c.bool_or("active", false)?
+    let window_id = c.i64_or("windowId", 0)?
+    let pinned = c.bool_or("pinned", false)?
+    let group_id = c.i64_or("groupId", -1)?
+    TabSnapshot { tab_id, url, title, active, window_id, pinned, group_id }
+}
+
+/// Copies a raw JSON value from `c` into an owned `str`.
+pub fn cursor_raw_str(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let raw = c.raw()?
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => "null",
+    }
+}
+
+/// Parses an extension -> relay JSON frame.
+pub fn parse_ext_message(raw: str) -> ExtMessage fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let tag = root.field("t")?.as_str()?
+    if tag == "ping" {
+        return .Ping
+    }
+    if tag == "hello" {
+        let user_agent = root.str_or("userAgent", "")?
+        let browser_version = root.str_or("browserVersion", "Chrome/unknown")?
+        let tabs: Vec<TabSnapshot> = []
+        if root.opt_field("tabs")? is .Some(tabs_cur) {
+            let iter = tabs_cur
+            loop {
+                match iter.next_elem()? {
+                    .None => break,
+                    .Some(elem) => {
+                        tabs.push(parse_tab_snapshot(elem)?)
+                        continue
+                    },
+                }
+            }
+        }
+        let attached_tab_ids: Vec<i64> = []
+        if root.opt_field("attachedTabIds")? is .Some(att_cur) {
+            let iter = att_cur
+            loop {
+                match iter.next_elem()? {
+                    .None => break,
+                    .Some(elem) => {
+                        attached_tab_ids.push(elem.as_i64()?)
+                        continue
+                    },
+                }
+            }
+        }
+        return .Hello { user_agent, browser_version, tabs, attached_tab_ids }
+    }
+    if tag == "rpcResult" {
+        let id = root.field("id")?.as_u64()?
+        let ok = root.field("ok")?.as_bool()?
+        let result_raw: Option<str> = match root.opt_field("result")? {
+            .Some(rc) => .Some(cursor_raw_str(rc)?),
+            .None => .None,
+        }
+        let error = root.opt_str("error")?
+        return .RpcResult { id, ok, result_raw, error }
+    }
+    if tag == "cdpEvent" {
+        let tab_id = root.field("tabId")?.as_i64()?
+        let session_id = root.opt_str("sessionId")?
+        let method = root.field("method")?.as_str()?
+        let params_raw: Option<str> = match root.opt_field("params")? {
+            .Some(pc) => .Some(cursor_raw_str(pc)?),
+            .None => .None,
+        }
+        return .CdpEvent { tab_id, session_id, method, params_raw }
+    }
+    if tag == "detached" {
+        let tab_id = root.field("tabId")?.as_i64()?
+        let reason = root.str_or("reason", "")?
+        return .Detached { tab_id, reason }
+    }
+    if tag == "tabCreated" {
+        let tab = parse_tab_snapshot(root.field("tab")?)?
+        return .TabCreated { tab }
+    }
+    if tag == "tabUpdated" {
+        let tab = parse_tab_snapshot(root.field("tab")?)?
+        return .TabUpdated { tab }
+    }
+    if tag == "tabRemoved" {
+        let tab_id = root.field("tabId")?.as_i64()?
+        return .TabRemoved { tab_id }
+    }
+    fail std.json.Bad { at: 0, field: .Some("t"), expected: "known extension message type", found: .Str }
+}
+
+/// Parses a downstream CDP command frame; returns `.None` if `id` or `method` is missing.
+pub fn parse_cdp_command(raw: str) -> Option<CdpCommand> {
+    let root = std.json.Cursor.new(raw)
+    try {
+        let id_opt = root.opt_i64("id")?
+        let method_opt = root.opt_str("method")?
+        let .Some(id) = id_opt else { return .None }
+        let .Some(method) = method_opt else { return .None }
+        let session_id = root.opt_str("sessionId")?
+        let params_raw: Option<str> = match root.opt_field("params")? {
+            .Some(pc) => .Some(cursor_raw_str(pc)?),
+            .None => .None,
+        }
+        .Some(CdpCommand { id, method, session_id, params_raw })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Parses `{ "tab": TabSnapshot }` from a `createTab` RPC result.
+pub fn parse_create_tab_result(result_raw: Option<str>) -> Option<TabSnapshot> {
+    let .Some(raw) = result_raw else { return .None }
+    let root = std.json.Cursor.new(raw)
+    try {
+        .Some(parse_tab_snapshot(root.field("tab")?)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Parses `{ "grouped": { "<tabId>": <groupId>, ... } }` from a `group` RPC result.
+pub fn parse_group_result(result_raw: Option<str>) -> Map<i64, i64> {
+    let .Some(raw) = result_raw else { return Map.new() }
+    let root = std.json.Cursor.new(raw)
+    try {
+        let out: Map<i64, i64> = Map.new()
+        if root.opt_field("grouped")? is .Some(grouped) {
+            let iter = grouped
+            loop {
+                match iter.next_field()? {
+                    .None => break,
+                    .Some(field) => {
+                        let key_ok: Option<i64> = try {
+                            let key_str = std.text.from_utf8_slice(field.key_raw)?
+                            .Some(std.num.parse_i64(key_str)?)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                            std.Overflow {} => .None,
+                        }
+                        let val_ok: Option<i64> = try {
+                            .Some(field.value.as_i64()?)
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        if key_ok is .Some(tab_id) {
+                            if val_ok is .Some(group_id) {
+                                out.insert(tab_id, group_id)
+                            }
+                        }
+                        continue
+                    },
+                }
+            }
+        }
+        out
+    } catch {
+        std.json.Bad { .. } => Map.new(),
+    }
+}
+
+// ---- JSON encoders ----------------------------------------------------------
+
+priv fn finish_json(move out: std.bytes.Bytes) -> str {
+    try { out.into_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn push_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, val)
+}
+
+priv fn push_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool, comma: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn push_kv_i64(mut out: std.bytes.Bytes, key: str, val: i64, comma: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_i64(val)
+}
+
+priv fn push_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64, comma: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(val)
+}
+
+priv fn push_kv_raw(mut out: std.bytes.Bytes, key: str, raw: str, comma: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(raw)
+}
+
+priv fn push_target_info(mut out: std.bytes.Bytes, info: TargetInfo) {
+    out.push_byte('{')
+    push_kv_str(mut out, "targetId", info.target_id, false)
+    push_kv_str(mut out, "type", info.target_type, true)
+    push_kv_str(mut out, "title", info.title, true)
+    push_kv_str(mut out, "url", info.url, true)
+    push_kv_bool(mut out, "attached", info.attached, true)
+    push_kv_bool(mut out, "canAccessOpener", info.can_access_opener, true)
+    out.push_byte('}')
+}
+
+/// Encodes `{"t":"pong"}`.
+pub fn encode_pong() -> str {
+    r#"{"t":"pong"}"#
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"attach"|"detach"|"removeTab"|"activateTab","tabId":T}`.
+pub fn encode_rpc_tab_op(id: u64, op: str, tab_id: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", op, true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"createTab","url":...}`.
+pub fn encode_rpc_create_tab(id: u64, url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "createTab", true)
+    push_kv_str(mut out, "url", url, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"send","tabId":T,"sessionId"?:...,"method":...,"params"?:...}`.
+pub fn encode_rpc_send(
+    id: u64,
+    tab_id: i64,
+    session_id: Option<str>,
+    method: str,
+    params_raw: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "send", true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    if session_id is .Some(sid) {
+        push_kv_str(mut out, "sessionId", sid, true)
+    }
+    push_kv_str(mut out, "method", method, true)
+    if params_raw is .Some(raw) {
+        push_kv_raw(mut out, "params", raw, true)
+    }
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"group","tabIds":[...],"title":...,"color":...}`.
+pub fn encode_rpc_group(id: u64, tab_ids: [i64], title: str, color: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "group", true)
+    out.push_str(r#","tabIds":["#)
+    for i in 0..tab_ids.len {
+        if i > 0 { out.push_byte(',') }
+        out.push_i64(tab_ids[i])
+    }
+    out.push_byte(']')
+    push_kv_str(mut out, "title", title, true)
+    push_kv_str(mut out, "color", color, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"ungroup","tabIds":[...]}`.
+pub fn encode_rpc_ungroup(id: u64, tab_ids: [i64]) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "ungroup", true)
+    out.push_str(r#","tabIds":["#)
+    for i in 0..tab_ids.len {
+        if i > 0 { out.push_byte(',') }
+        out.push_i64(tab_ids[i])
+    }
+    out.push_str("]}")
+    finish_json(move out)
+}
+
+/// Encodes a CDP reply `{"id":N,"sessionId"?:...,"result":<raw>}`.
+pub fn encode_cdp_reply(id: i64, session_id: Option<str>, result_raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    push_kv_i64(mut out, "id", id, false)
+    if session_id is .Some(sid) {
+        push_kv_str(mut out, "sessionId", sid, true)
+    }
+    push_kv_raw(mut out, "result", result_raw, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes a CDP error `{"id":N,"sessionId"?:...,"error":{"code":C,"message":M}}`.
+pub fn encode_cdp_error(id: i64, session_id: Option<str>, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    push_kv_i64(mut out, "id", id, false)
+    if session_id is .Some(sid) {
+        push_kv_str(mut out, "sessionId", sid, true)
+    }
+    out.push_str(r#","error":{"code":"#)
+    out.push_i64(code)
+    out.push_str(r#","message":"#)
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    finish_json(move out)
+}
+
+/// Encodes a CDP event `{"sessionId"?:...,"method":...,"params"?:<raw>}`.
+pub fn encode_cdp_event(session_id: Option<str>, method: str, params_raw: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_byte('{')
+    let comma = false
+    if session_id is .Some(sid) {
+        push_kv_str(mut out, "sessionId", sid, false)
+        comma = true
+    }
+    push_kv_str(mut out, "method", method, comma)
+    if params_raw is .Some(raw) {
+        push_kv_raw(mut out, "params", raw, true)
+    }
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"targetInfo": ...}`.
+pub fn encode_target_info_wrap(info: TargetInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str(r#"{"targetInfo":"#)
+    push_target_info(mut out, info)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"sessionId":S,"targetInfo":...,"waitingForDebugger":false}`.
+pub fn encode_attached_params(session_id: str, info: TargetInfo) -> str {
+    let out = std.bytes.Bytes.with_capacity(224)
+    out.push_byte('{')
+    push_kv_str(mut out, "sessionId", session_id, false)
+    out.push_str(r#","targetInfo":"#)
+    push_target_info(mut out, info)
+    push_kv_bool(mut out, "waitingForDebugger", false, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"sessionId":S,"targetId":T}`.
+pub fn encode_detached_params(session_id: str, target_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('{')
+    push_kv_str(mut out, "sessionId", session_id, false)
+    push_kv_str(mut out, "targetId", target_id, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"targetId":T}`.
+pub fn encode_target_id_obj(target_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('{')
+    push_kv_str(mut out, "targetId", target_id, false)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"sessionId":S}`.
+pub fn encode_session_id_obj(session_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('{')
+    push_kv_str(mut out, "sessionId", session_id, false)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `Browser.getVersion` result payload.
+pub fn encode_browser_version(product: str, user_agent: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte('{')
+    push_kv_str(mut out, "protocolVersion", "1.3", false)
+    push_kv_str(mut out, "product", product, true)
+    push_kv_str(mut out, "revision", "", true)
+    push_kv_str(mut out, "userAgent", user_agent, true)
+    push_kv_str(mut out, "jsVersion", "", true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `GET /json/version` payload.
+pub fn encode_version_info(browser: str, user_agent: str, ws_url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(288)
+    out.push_byte('{')
+    push_kv_str(mut out, "Browser", browser, false)
+    push_kv_str(mut out, "Protocol-Version", "1.3", true)
+    push_kv_str(mut out, "User-Agent", user_agent, true)
+    push_kv_str(mut out, "V8-Version", "", true)
+    push_kv_str(mut out, "WebKit-Version", "", true)
+    push_kv_str(mut out, "webSocketDebuggerUrl", ws_url, true)
+    push_kv_str(mut out, "t3RelayVersion", "0.1.0", true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `GET /json` / `GET /json/list` target list payload.
+pub fn encode_target_list(entries: Vec<TargetInfo>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        push_kv_str(mut out, "id", entries[i].target_id, false)
+        push_kv_str(mut out, "type", entries[i].target_type, true)
+        push_kv_str(mut out, "title", entries[i].title, true)
+        push_kv_str(mut out, "url", entries[i].url, true)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    finish_json(move out)
+}
+
+/// Encodes `Target.getTargets` result `{"targetInfos":[...]}`.
+pub fn encode_target_infos_obj(entries: Vec<TargetInfo>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str(r#"{"targetInfos":["#)
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        push_target_info(mut out, entries[i])
+    }
+    out.push_str("]}")
+    finish_json(move out)
+}

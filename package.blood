@@ -1,0 +1,5 @@
+Package {
+    name: "t3_relay"
+    version: "0.1.0"
+    entry: "t3_relay.main"
+}

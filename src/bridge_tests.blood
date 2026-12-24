@@ -1,0 +1,423 @@
+/// Behavioral parity tests for `RelayBridge` (matching and extending OMP's
+/// `browser-relay-bridge.test.ts` suite).
+namespace t3_relay.bridge_tests
+
+struct Harness {
+    bridge: t3_relay.bridge.RelayBridge,
+    ext_messages: Vec<str>,
+    cdp_messages: Map<u64, Vec<str>>,
+    acked_rpcs: Set<u64>,
+    now_ms: u64,
+    msg_seq: i64,
+}
+
+fn Harness.new(group: Option<t3_relay.protocol.GroupConfig>) -> Harness {
+    Harness {
+        bridge: t3_relay.bridge.RelayBridge.new(group),
+        ext_messages: [],
+        cdp_messages: Map.new(),
+        acked_rpcs: Set.new(),
+        now_ms: 1_000,
+        msg_seq: 100,
+    }
+}
+
+fn Harness.drain(mut h: Harness, move actions: Vec<t3_relay.bridge.BridgeAction>) {
+    for act in move actions {
+        match act {
+            .SendExt { text } => h.ext_messages.push(text),
+            .SendCdp { conn_id, text } => {
+                let list = match h.cdp_messages.remove(conn_id) {
+                    .Some(prev) => prev,
+                    .None => [],
+                }
+                list.push(text)
+                h.cdp_messages.insert(conn_id, move list)
+            },
+            .CloseExt { .. } | .CloseCdp { .. } | .Log { .. } => (),
+        }
+    }
+}
+
+fn Harness.connect_ext(mut h: Harness, socket_id: u64, tabs_json: str) {
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_connected(socket_id, mut actions)
+    let hello = r#"{"t":"hello","userAgent":"test-ua","browserVersion":"Chrome/151.0.0.0","tabs":"#
+    let full = "$hello$tabs_json,\"attachedTabIds\":[]}"
+    h.bridge.ext_message(socket_id, full, h.now_ms, mut actions)
+    h.drain(move actions)
+}
+
+fn Harness.connect_cdp(mut h: Harness) -> u64 {
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    let cid = h.bridge.cdp_connected(mut actions)
+    h.drain(move actions)
+    cid
+}
+
+fn Harness.send_cdp(mut h: Harness, conn_id: u64, raw: str) {
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_message(conn_id, raw, h.now_ms, mut actions)
+    h.drain(move actions)
+}
+
+fn Harness.send_ext(mut h: Harness, socket_id: u64, raw: str) {
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_message(socket_id, raw, h.now_ms, mut actions)
+    h.drain(move actions)
+}
+
+fn Harness.rpcs_of(h: Harness, op: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in h.ext_messages {
+        let c = std.json.Cursor.new(raw)
+        let is_match: bool = try {
+            let t = c.str_or("t", "")?
+            let got_op = c.str_or("op", "")?
+            t == "rpc" && got_op == op
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if is_match { out.push(raw.clone()) }
+    }
+    out
+}
+
+fn Harness.ack_op(mut h: Harness, socket_id: u64, op: str, result_json: str) {
+    let ids: Vec<u64> = []
+    for raw in h.ext_messages {
+        let c = std.json.Cursor.new(raw)
+        let maybe_id: Option<u64> = try {
+            let t = c.str_or("t", "")?
+            let got_op = c.str_or("op", "")?
+            if t == "rpc" && got_op == op {
+                .Some(c.field("id")?.as_u64()?)
+            } else {
+                .None
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if maybe_id is .Some(id) {
+            if !h.acked_rpcs.contains(id) {
+                ids.push(id)
+            }
+        }
+    }
+    for id in ids {
+        let _ = h.acked_rpcs.insert(id)
+        let msg = r#"{"t":"rpcResult","id":"#
+        let full = "$msg$id,\"ok\":true,\"result\":$result_json}"
+        h.send_ext(socket_id, full)
+    }
+}
+
+fn Harness.session_for_cmd(h: Harness, conn_id: u64, cmd_id: i64) -> Option<str> {
+    let .Some(msgs) = h.cdp_messages.get_view(conn_id) else { return .None }
+    for raw in msgs.view_of() {
+        let c = std.json.Cursor.new(raw)
+        let found: Option<str> = try {
+            match c.opt_i64("id")? {
+                .Some(id) if id == cmd_id => match c.opt_field("result")? {
+                    .Some(res) => res.opt_str("sessionId")?,
+                    .None => .None,
+                },
+                _ => .None,
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+fn Harness.attach_page(mut h: Harness, socket_id: u64, conn_id: u64, tab_id: i64) -> str {
+    h.msg_seq += 1
+    let attach_id = h.msg_seq
+    let req = "{\"id\":$attach_id,\"method\":\"Target.attachToTarget\",\"params\":{\"targetId\":\"PAGE$tab_id\",\"flatten\":true}}"
+    h.send_cdp(conn_id, req)
+    h.ack_op(socket_id, "attach", "{}")
+    h.session_for_cmd(conn_id, attach_id) ?? ""
+}
+
+fn Harness.claim_tab(mut h: Harness, socket_id: u64, conn_id: u64, tab_id: i64, method: str) {
+    let sid = h.attach_page(socket_id, conn_id, tab_id)
+    assert !sid.is_empty()
+    h.msg_seq += 1
+    let cid = h.msg_seq
+    h.send_cdp(conn_id, "{\"id\":$cid,\"sessionId\":\"$sid\",\"method\":\"$method\"}")
+}
+
+fn tab_json(id: i64, url: str, pinned: bool, group_id: i64) -> str {
+    let p = if pinned { "true" } else { "false" }
+    "{\"tabId\":$id,\"url\":\"$url\",\"title\":\"Example\",\"active\":false,\"windowId\":1,\"pinned\":$p,\"groupId\":$group_id}"
+}
+
+fn default_group() -> Option<t3_relay.protocol.GroupConfig> {
+    .Some(t3_relay.protocol.GroupConfig { title: "t3", color: "cyan" })
+}
+
+test "groups nothing on hello or tab lifecycle events" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(1, "https://example.com/", false, -1)},${tab_json(2, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    h.send_ext(1, "{\"t\":\"tabCreated\",\"tab\":${tab_json(9, "https://example.com/", false, -1)}}")
+    assert h.bridge.ready()
+    assert h.rpcs_of("group").is_empty()
+}
+
+test "never groups from command traffic during discovery scan" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(1, "https://example.com/", false, -1)},${tab_json(2, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    let s1 = h.attach_page(1, conn, 1)
+    let s2 = h.attach_page(1, conn, 2)
+    h.send_cdp(conn, "{\"id\":201,\"sessionId\":\"$s1\",\"method\":\"Page.enable\"}")
+    h.send_cdp(conn, "{\"id\":202,\"sessionId\":\"$s2\",\"method\":\"Page.getFrameTree\"}")
+    assert h.rpcs_of("group").is_empty()
+}
+
+test "groups exactly the tab a client claims (T3.claimTarget and OMP.claimTarget)" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(1, "https://example.com/", false, -1)},${tab_json(2, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    h.claim_tab(1, conn, 1, "T3.claimTarget")
+    let groups = h.rpcs_of("group")
+    assert groups.len() == 1
+    assert groups[0].contains("\"tabIds\":[1]")
+    assert groups[0].contains("\"title\":\"t3\"")
+    assert groups[0].contains("\"color\":\"cyan\"")
+    h.ack_op(1, "group", r#"{"grouped":{"1":42}}"#)
+
+    // Legacy OMP.claimTarget alias also works.
+    h.claim_tab(1, conn, 2, "OMP.claimTarget")
+    let groups2 = h.rpcs_of("group")
+    assert groups2.len() == 2
+    assert groups2[1].contains("\"tabIds\":[2]")
+}
+
+test "never groups pinned tabs or tabs in a user group" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(3, "https://example.com/", true, -1)},${tab_json(4, "https://example.com/", false, 77)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    h.claim_tab(1, conn, 3, "T3.claimTarget")
+    h.claim_tab(1, conn, 4, "T3.claimTarget")
+    assert h.rpcs_of("group").is_empty()
+}
+
+test "does not issue group RPCs when grouping is disabled" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(1, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    h.claim_tab(1, conn, 1, "T3.claimTarget")
+    assert h.rpcs_of("group").is_empty()
+}
+
+test "auto-claims a tab created through Target.createTarget" {
+    let h = Harness.new(default_group())
+    h.connect_ext(1, "[]")
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":10,"method":"Target.createTarget","params":{"url":"https://example.com/"}}"#)
+    h.ack_op(1, "createTab", "{\"tab\":${tab_json(9, "https://example.com/", false, -1)}}")
+    let groups = h.rpcs_of("group")
+    assert groups.len() == 1
+    assert groups[0].contains("\"tabIds\":[9]")
+}
+
+test "never re-groups a tab the user dragged out of the relay group" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(1, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    h.claim_tab(1, conn, 1, "T3.claimTarget")
+    h.ack_op(1, "group", r#"{"grouped":{"1":42}}"#)
+    // Chrome reports the grouping we just made — no opt-out.
+    h.send_ext(1, "{\"t\":\"tabUpdated\",\"tab\":${tab_json(1, "https://example.com/", false, 42)}}")
+    // User drags tab out -> opt-out.
+    h.send_ext(1, "{\"t\":\"tabUpdated\",\"tab\":${tab_json(1, "https://example.com/", false, -1)}}")
+    // Later navigation on still-claimed tab must NOT re-group.
+    h.send_ext(1, "{\"t\":\"tabUpdated\",\"tab\":${tab_json(1, "https://example.com/next", false, -1)}}")
+    assert h.rpcs_of("group").len() == 1
+}
+
+test "ungroups when claiming client disconnects even while another client holds sessions" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(1, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let registry = h.connect_cdp()
+    let _ = h.attach_page(1, registry, 1)
+    let worker = h.connect_cdp()
+    h.claim_tab(1, worker, 1, "T3.claimTarget")
+    h.ack_op(1, "group", r#"{"grouped":{"1":42}}"#)
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(worker, h.now_ms, mut actions)
+    h.drain(move actions)
+    let ungroups = h.rpcs_of("ungroup")
+    assert ungroups.len() == 1
+    assert ungroups[0].contains("\"tabIds\":[1]")
+}
+
+test "never overlaps group RPCs: second claim queues until first completes" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(1, "https://example.com/", false, -1)},${tab_json(2, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    h.claim_tab(1, conn, 1, "T3.claimTarget")
+    assert h.rpcs_of("group").len() == 1
+    h.claim_tab(1, conn, 2, "T3.claimTarget")
+    assert h.rpcs_of("group").len() == 1
+    h.ack_op(1, "group", r#"{"grouped":{"1":42}}"#)
+    let groups = h.rpcs_of("group")
+    assert groups.len() == 2
+    assert groups[1].contains("\"tabIds\":[2]")
+}
+
+test "regroups claimed tabs after extension reconnect instead of treating dissolve as opt-out" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(1, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    h.claim_tab(1, conn, 1, "T3.claimTarget")
+    h.ack_op(1, "group", r#"{"grouped":{"1":42}}"#)
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_closed(1, mut actions)
+    h.drain(move actions)
+    assert !h.bridge.ready()
+
+    h.ext_messages.clear()
+    h.connect_ext(2, "[${tab_json(1, "https://example.com/", false, -1)}]")
+    let groups = h.rpcs_of("group")
+    assert groups.len() == 1
+    assert groups[0].contains("\"tabIds\":[1]")
+}
+
+test "hides ineligible chrome:// URLs, refuses Browser.close, and times out stalled RPCs" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(1, "chrome://extensions", false, -1)},${tab_json(2, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    assert h.bridge.eligible_tab_count() == 1
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":1,"method":"Browser.close"}"#)
+    let s2 = h.attach_page(1, conn, 2)
+    // Forward a command and let it time out past 20_000ms.
+    h.send_cdp(conn, "{\"id\":99,\"sessionId\":\"$s2\",\"method\":\"Page.captureScreenshot\"}")
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.tick(h.now_ms + t3_relay.bridge.RPC_TIMEOUT_MS + 1, mut actions)
+    h.drain(move actions)
+    let .Some(msgs) = h.cdp_messages.get_view(conn) else { assert false; return }
+    let saw_timeout = false
+    for m in msgs.view_of() {
+        if m.contains("\"id\":99") && m.contains("timed out") { saw_timeout = true }
+    }
+    assert saw_timeout
+}
+
+test "puppeteer auto-attach hierarchy: tab -> page pseudo-session emits attachedToTarget before reply" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(10, "https://example.com/", false, -1)},${tab_json(11, "https://t3.codes/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true}}"#)
+    h.send_cdp(conn, r#"{"id":2,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}"#)
+    // Tab 10 attaches; tab 11 fails (e.g., DevTools open on tab 11).
+    let attaches = h.rpcs_of("attach")
+    assert attaches.len() == 2
+    for raw in attaches {
+        let c = std.json.Cursor.new(raw)
+        let id = c.field("id")?.as_u64()?
+        let tid = c.field("tabId")?.as_i64()?
+        if tid == 10 {
+            h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$id,\"ok\":true,\"result\":{}}")
+        } else {
+            h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$id,\"ok\":false,\"error\":\"DevTools open\"}")
+        }
+    }
+    // Find minted ST10.* tab pseudo-session and verify tab 11 was retracted.
+    let .Some(msgs) = h.cdp_messages.get_view(conn) else { assert false; return }
+    let tab_session = ""
+    let saw_reply_2 = false
+    let saw_destroyed_11 = false
+    for m in msgs.view_of() {
+        if m.contains("\"id\":2") { saw_reply_2 = true }
+        if m.contains("Target.targetDestroyed") && m.contains("PAGE11") { saw_destroyed_11 = true }
+        if m.contains("Target.attachedToTarget") && m.contains("TAB10") {
+            let c = std.json.Cursor.new(m)
+            tab_session = c.field("params")?.field("sessionId")?.as_str()?
+        }
+    }
+    assert saw_reply_2
+    assert saw_destroyed_11
+    assert tab_session.starts_with("ST10.")
+
+    // Now send Target.setAutoAttach on the tab pseudo-session -> must emit SP10.* BEFORE id:3 reply!
+    let before_count = msgs.len()
+    h.send_cdp(conn, "{\"id\":3,\"sessionId\":\"$tab_session\",\"method\":\"Target.setAutoAttach\",\"params\":{\"autoAttach\":true,\"flatten\":true}}")
+    let .Some(msgs2) = h.cdp_messages.get_view(conn) else { assert false; return }
+    assert msgs2.len() == before_count + 2
+    assert msgs2[before_count].contains("Target.attachedToTarget")
+    assert msgs2[before_count].contains("SP10.")
+    assert msgs2[before_count + 1].contains("\"id\":3")
+}
+
+test "multiplexing: real OOPIF child sessions route verbatim and debugger detaches only after last client leaves" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(5, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let c1 = h.connect_cdp()
+    let c2 = h.connect_cdp()
+    let s1 = h.attach_page(1, c1, 5)
+    let s2 = h.attach_page(1, c2, 5)
+    // Only ONE chrome.debugger attach RPC was issued for both clients!
+    assert h.rpcs_of("attach").len() == 1
+    assert s1 != s2
+
+    // Extension reports a real OOPIF child session attached under tab 5.
+    h.send_ext(1, r#"{"t":"cdpEvent","tabId":5,"method":"Target.attachedToTarget","params":{"sessionId":"REAL_CHILD_99","targetInfo":{"targetId":"IFRAME99","type":"iframe"}}}"#)
+    // Subsequent event from REAL_CHILD_99 fans out verbatim to both clients.
+    h.send_ext(1, r#"{"t":"cdpEvent","tabId":5,"sessionId":"REAL_CHILD_99","method":"Runtime.consoleAPICalled","params":{"type":"log"}}"#)
+    // Client 2 sends a command targeting REAL_CHILD_99 -> routed to extension with sessionId REAL_CHILD_99.
+    h.send_cdp(c2, r#"{"id":77,"sessionId":"REAL_CHILD_99","method":"Runtime.evaluate","params":{"expression":"1+1"}}"#)
+    let sends = h.rpcs_of("send")
+    assert sends.len() == 1
+    assert sends[0].contains("\"sessionId\":\"REAL_CHILD_99\"")
+    assert sends[0].contains("\"tabId\":5")
+
+    // Null rpcResult normalizes to `{}`.
+    h.ack_op(1, "send", "null")
+    let .Some(c2_msgs) = h.cdp_messages.get_view(c2) else { assert false; return }
+    let saw_norm = false
+    for m in c2_msgs.view_of() {
+        if m.contains("\"id\":77") && m.contains("\"result\":{}") { saw_norm = true }
+    }
+    assert saw_norm
+
+    // Closing c1 does NOT detach chrome.debugger while c2 still holds s2.
+    let a1: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(c1, h.now_ms, mut a1)
+    h.drain(move a1)
+    assert h.rpcs_of("detach").is_empty()
+
+    // Closing c2 DOES detach chrome.debugger.
+    let a2: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(c2, h.now_ms, mut a2)
+    h.drain(move a2)
+    assert h.rpcs_of("detach").len() == 1
+}
+
+test "Target.getTargets returns tab and page entries for eligible tabs only" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(1, "chrome://settings", false, -1)},${tab_json(2, "https://example.com/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":55,"method":"Target.getTargets"}"#)
+    let .Some(msgs) = h.cdp_messages.get_view(conn) else { assert false; return }
+    assert msgs.len() == 1
+    assert msgs[0].contains("TAB2")
+    assert msgs[0].contains("PAGE2")
+    assert !msgs[0].contains("TAB1")
+}

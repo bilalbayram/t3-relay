@@ -1,0 +1,1605 @@
+/// Multiplexing CDP bridge between downstream CDP clients and the MV3 extension.
+///
+/// Pure synchronous state machine: every external event (`ext_connected`,
+/// `ext_message`, `ext_closed`, `cdp_connected`, `cdp_message`, `cdp_closed`,
+/// `tick`) updates state and appends outbound socket commands to `Vec<BridgeAction>`.
+/// This keeps the bridge 100% deterministic and unit-testable without sockets or timers.
+namespace t3_relay.bridge
+
+pub const RPC_TIMEOUT_MS: u64 = 20_000
+pub const CDP_ERROR_METHOD_NOT_FOUND: i64 = -32601
+pub const CDP_ERROR_SERVER: i64 = -32000
+
+/// Outbound effects requested by `RelayBridge`.
+pub enum BridgeAction {
+    SendExt { text: str }
+    CloseExt { socket_id: u64 }
+    SendCdp { conn_id: u64, text: str }
+    CloseCdp { conn_id: u64 }
+    Log { message: str }
+}
+
+/// Kind of minted pseudo-session.
+@derive(Copy, Eq)
+pub enum SessionKind {
+    Tab
+    Page
+}
+
+/// Target reference stored per minted session id.
+@derive(Copy, Eq)
+pub struct SessionRef {
+    pub kind: SessionKind,
+    pub tab_id: i64,
+}
+
+/// Downstream CDP client connection state.
+pub struct CdpConnection {
+    pub id: u64,
+    pub discover: bool,
+    pub auto_attach: bool,
+    pub sessions: Map<str, SessionRef>,
+    pub claims: Set<i64>,
+}
+
+/// Tracked state of one Chrome/Helium tab.
+pub struct TabState {
+    pub tab_id: i64,
+    pub url: str,
+    pub title: str,
+    pub active: bool,
+    pub window_id: i64,
+    pub pinned: bool,
+    pub group_id: i64,
+    pub attached: bool,
+    pub banned: bool,
+    pub announced: bool,
+    pub attaching: bool,
+    pub grouped: bool,
+    pub grouping: bool,
+    pub relay_group_id: Option<i64>,
+    pub group_opt_out: bool,
+    pub real_sessions: Set<str>,
+}
+
+/// Metadata supplied by the extension's `hello` handshake.
+pub struct ExtInfo {
+    pub user_agent: str,
+    pub browser_version: str,
+}
+
+/// Continuation waiting for a tab's `attach` RPC to finish.
+pub enum AttachWaiter {
+    AutoAttachBatch { batch_id: u64 }
+    SingleAttach {
+        conn_id: u64,
+        cdp_id: i64,
+        session_id: Option<str>,
+        kind: SessionKind,
+        tab_id: i64,
+    }
+    AutoAttachNewTab { conn_id: u64, tab_id: i64 }
+    ReattachAfterHello { tab_id: i64 }
+}
+
+/// In-flight `Target.setAutoAttach` batch waiting on zero or more tab attaches.
+pub struct AutoAttachBatch {
+    pub conn_id: u64,
+    pub cdp_id: i64,
+    pub session_id: Option<str>,
+    pub tab_ids: Vec<i64>,
+    pub remaining: u64,
+}
+
+/// Continuation invoked when an extension RPC completes or times out.
+pub enum RpcCont {
+    AttachTab { tab_id: i64 }
+    ForwardCdp { conn_id: u64, cdp_id: i64, session_id: Option<str> }
+    CreateTab { conn_id: u64, cdp_id: i64, session_id: Option<str> }
+    CloseTab { conn_id: u64, cdp_id: i64, session_id: Option<str> }
+    ActivateTab { conn_id: u64, cdp_id: i64, session_id: Option<str> }
+    GroupBatch { tab_ids: Vec<i64> }
+    FireAndForget
+}
+
+/// One pending extension RPC.
+pub struct PendingRpc {
+    pub op: str,
+    pub deadline_ms: u64,
+    pub cont: RpcCont,
+}
+
+/// Complete relay bridge state.
+pub struct RelayBridge {
+    tabs: Map<i64, TabState>,
+    conns: Map<u64, CdpConnection>,
+    conn_seq: u64,
+    session_seq: u64,
+    rpc_seq: u64,
+    batch_seq: u64,
+    ext_socket_id: Option<u64>,
+    ext_info: Option<ExtInfo>,
+    pending_rpc: Map<u64, PendingRpc>,
+    attach_waiters: Map<i64, Vec<AttachWaiter>>,
+    auto_attach_batches: Map<u64, AutoAttachBatch>,
+    real_session_tabs: Map<str, i64>,
+    group: Option<t3_relay.protocol.GroupConfig>,
+    group_queue: Vec<i64>,
+    group_draining: bool,
+}
+
+pub fn RelayBridge.new(group: Option<t3_relay.protocol.GroupConfig>) -> RelayBridge {
+    RelayBridge {
+        tabs: Map.new(),
+        conns: Map.new(),
+        conn_seq: 0,
+        session_seq: 0,
+        rpc_seq: 0,
+        batch_seq: 0,
+        ext_socket_id: .None,
+        ext_info: .None,
+        pending_rpc: Map.new(),
+        attach_waiters: Map.new(),
+        auto_attach_batches: Map.new(),
+        real_session_tabs: Map.new(),
+        group: group.clone(),
+        group_queue: [],
+        group_draining: false,
+    }
+}
+
+/// True once the extension is connected and has completed its `hello` handshake.
+pub fn RelayBridge.ready(b: RelayBridge) -> bool {
+    b.ext_socket_id.is_some() && b.ext_info.is_some()
+}
+
+/// Number of currently eligible page targets.
+pub fn RelayBridge.eligible_tab_count(b: RelayBridge) -> u64 {
+    let count: u64 = 0
+    for tab_id in b.tabs.keys_view() {
+        if b.tabs.get_view(tab_id) is .Some(tab) {
+            if is_eligible(tab) { count += 1 }
+        }
+    }
+    count
+}
+
+/// Payload for `GET /json/version`.
+pub fn RelayBridge.version_json(b: RelayBridge, ws_url: str) -> str {
+    let browser = match b.ext_info {
+        .Some(info) => info.browser_version.clone(),
+        .None => "Chrome/unknown",
+    }
+    let ua = match b.ext_info {
+        .Some(info) => info.user_agent.clone(),
+        .None => "",
+    }
+    t3_relay.protocol.encode_version_info(browser, ua, ws_url)
+}
+
+/// Payload for `GET /json` and `GET /json/list`.
+pub fn RelayBridge.list_targets_json(b: RelayBridge) -> str {
+    let entries: Vec<t3_relay.protocol.TargetInfo> = []
+    for tab_id in b.tabs.keys_view() {
+        if b.tabs.get_view(tab_id) is .Some(tab) {
+            if is_eligible(tab) {
+                entries.push(t3_relay.protocol.TargetInfo {
+                    target_id: page_target_id(tab.tab_id),
+                    target_type: "page",
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                    attached: tab.attached,
+                    can_access_opener: false,
+                })
+            }
+        }
+    }
+    t3_relay.protocol.encode_target_list(entries)
+}
+
+// ---- Target ID & eligibility helpers ----------------------------------------
+
+pub fn tab_target_id(tab_id: i64) -> str {
+    "TAB$tab_id"
+}
+
+pub fn page_target_id(tab_id: i64) -> str {
+    "PAGE$tab_id"
+}
+
+pub fn parse_target_id(target_id: str) -> Option<SessionRef> {
+    if target_id.starts_with("TAB") && target_id.len() > 3 {
+        let digits = target_id[3..target_id.len()].clone()
+        return try {
+            .Some(SessionRef { kind: .Tab, tab_id: std.num.parse_i64(digits)? })
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow {} => .None,
+        }
+    }
+    if target_id.starts_with("PAGE") && target_id.len() > 4 {
+        let digits = target_id[4..target_id.len()].clone()
+        return try {
+            .Some(SessionRef { kind: .Page, tab_id: std.num.parse_i64(digits)? })
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow {} => .None,
+        }
+    }
+    .None
+}
+
+/// URLs `chrome.debugger` cannot attach to; hidden from downstream discovery entirely.
+pub fn is_ineligible_url(url: str) -> bool {
+    if url.is_empty() { return false }
+    let lower = t3_relay.ws.ascii_lower(url)
+    lower.starts_with("chrome:")
+        || lower.starts_with("devtools:")
+        || lower.starts_with("edge:")
+        || lower.starts_with("view-source:")
+        || lower.starts_with("chrome-extension:")
+        || lower.starts_with("chrome-untrusted:")
+        || lower.starts_with("chrome-search:")
+}
+
+fn is_eligible(tab: TabState) -> bool {
+    if tab.banned { return false }
+    !is_ineligible_url(tab.url)
+}
+
+fn tab_info(tab: TabState, attached: bool) -> t3_relay.protocol.TargetInfo {
+    let url = if tab.url.is_empty() { "about:blank" } else { tab.url.clone() }
+    t3_relay.protocol.TargetInfo {
+        target_id: tab_target_id(tab.tab_id),
+        target_type: "tab",
+        title: tab.title.clone(),
+        url,
+        attached,
+        can_access_opener: false,
+    }
+}
+
+fn page_info(tab: TabState, attached: bool) -> t3_relay.protocol.TargetInfo {
+    let url = if tab.url.is_empty() { "about:blank" } else { tab.url.clone() }
+    t3_relay.protocol.TargetInfo {
+        target_id: page_target_id(tab.tab_id),
+        target_type: "page",
+        title: tab.title.clone(),
+        url,
+        attached,
+        can_access_opener: false,
+    }
+}
+
+fn tab_state_from_snapshot(snap: t3_relay.protocol.TabSnapshot) -> TabState {
+    TabState {
+        tab_id: snap.tab_id,
+        url: snap.url.clone(),
+        title: snap.title.clone(),
+        active: snap.active,
+        window_id: snap.window_id,
+        pinned: snap.pinned,
+        group_id: snap.group_id,
+        attached: false,
+        banned: false,
+        announced: false,
+        attaching: false,
+        grouped: false,
+        grouping: false,
+        relay_group_id: .None,
+        group_opt_out: false,
+        real_sessions: Set.new(),
+    }
+}
+
+fn sessions_for_tab(conn: CdpConnection, tab_id: i64, kind_filter: Option<SessionKind>) -> Vec<str> {
+    let out: Vec<str> = []
+    for sid in conn.sessions.keys_view() {
+        if conn.sessions.get_view(sid) is .Some(sref) {
+            if sref.tab_id == tab_id {
+                let matches = match kind_filter {
+                    .None => true,
+                    .Some(want) => sref.kind == want,
+                }
+                if matches { out.push(sid.clone()) }
+            }
+        }
+    }
+    out
+}
+
+// ---- Extension lifecycle ----------------------------------------------------
+
+/// A new extension socket connected; replaces any previous one.
+pub fn RelayBridge.ext_connected(mut b: RelayBridge, socket_id: u64, mut out: Vec<BridgeAction>) {
+    if b.ext_socket_id is .Some(prev) {
+        if prev != socket_id {
+            out.push(.Log { message: "replacing extension socket" })
+            out.push(.CloseExt { socket_id: prev })
+        }
+    }
+    b.ext_socket_id = .Some(socket_id)
+}
+
+/// Extension socket closed; fails all pending RPCs and resets attachment/group state.
+pub fn RelayBridge.ext_closed(mut b: RelayBridge, socket_id: u64, mut out: Vec<BridgeAction>) {
+    let .Some(cur) = b.ext_socket_id else { return }
+    if cur != socket_id { return }
+    b.ext_socket_id = .None
+    b.ext_info = .None
+
+    let rpc_ids: Vec<u64> = []
+    for id in b.pending_rpc.keys_view() { rpc_ids.push(id) }
+    for id in rpc_ids {
+        if b.pending_rpc.remove(id) is .Some(pending) {
+            complete_rpc_err(mut b, pending.cont, "relay extension disconnected", 0, mut out)
+        }
+    }
+
+    let tab_ids: Vec<i64> = []
+    for tid in b.tabs.keys_view() { tab_ids.push(tid) }
+    for tid in tab_ids {
+        if b.tabs.remove(tid) is .Some(tab) {
+            let t = tab
+            t.attached = false
+            t.attaching = false
+            // Reset grouping state so reconnect regroups instead of treating
+            // extension-side dissolve as user opt-out.
+            t.grouped = false
+            t.grouping = false
+            t.relay_group_id = .None
+            b.tabs.insert(tid, move t)
+        }
+    }
+    b.group_queue.clear()
+    b.group_draining = false
+}
+
+/// Processes a text message received from the extension socket.
+pub fn RelayBridge.ext_message(
+    mut b: RelayBridge,
+    socket_id: u64,
+    raw: str,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    let .Some(cur) = b.ext_socket_id else { return }
+    if cur != socket_id { return }
+    let msg = try {
+        t3_relay.protocol.parse_ext_message(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            out.push(.Log { message: "dropping malformed extension message" })
+            return
+        },
+    }
+    match msg {
+        .Ping => {
+            out.push(.SendExt { text: t3_relay.protocol.encode_pong() })
+        },
+        .Hello { user_agent, browser_version, tabs, attached_tab_ids } => {
+            on_hello(mut b, user_agent, browser_version, tabs, attached_tab_ids, now_ms, mut out)
+        },
+        .RpcResult { id, ok, result_raw, error } => {
+            let .Some(pending) = b.pending_rpc.remove(id) else { return }
+            if ok {
+                complete_rpc_ok(mut b, pending.cont, result_raw, now_ms, mut out)
+            } else {
+                let err_msg = error ?? "extension rpc failed"
+                complete_rpc_err(mut b, pending.cont, err_msg, now_ms, mut out)
+            }
+        },
+        .CdpEvent { tab_id, session_id, method, params_raw } => {
+            on_cdp_event(mut b, tab_id, session_id, method, params_raw, mut out)
+        },
+        .Detached { tab_id, reason } => {
+            on_tab_detached(mut b, tab_id, reason, now_ms, mut out)
+        },
+        .TabCreated { tab } => {
+            on_tab_upsert(mut b, tab, false, now_ms, mut out)
+        },
+        .TabUpdated { tab } => {
+            on_tab_upsert(mut b, tab, false, now_ms, mut out)
+        },
+        .TabRemoved { tab_id } => {
+            on_tab_removed(mut b, tab_id, mut out)
+        },
+    }
+}
+
+/// Periodic timer sweep: times out any in-flight extension RPC past its deadline.
+pub fn RelayBridge.tick(mut b: RelayBridge, now_ms: u64, mut out: Vec<BridgeAction>) {
+    let expired: Vec<u64> = []
+    for id in b.pending_rpc.keys_view() {
+        if b.pending_rpc.get_view(id) is .Some(p) {
+            if now_ms >= p.deadline_ms {
+                expired.push(id)
+            }
+        }
+    }
+    for id in expired {
+        if b.pending_rpc.remove(id) is .Some(pending) {
+            let msg = "extension rpc '${pending.op}' timed out after ${RPC_TIMEOUT_MS}ms"
+            complete_rpc_err(mut b, pending.cont, msg, now_ms, mut out)
+        }
+    }
+}
+
+fn on_hello(
+    mut b: RelayBridge,
+    user_agent: str,
+    browser_version: str,
+    tabs: Vec<t3_relay.protocol.TabSnapshot>,
+    attached_tab_ids: Vec<i64>,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    let version_log = browser_version.clone()
+    b.ext_info = .Some(ExtInfo { user_agent: user_agent.clone(), browser_version: browser_version.clone() })
+    let seen: Set<i64> = Set.new()
+    let attached_now: Set<i64> = Set.new()
+    for tid in attached_tab_ids {
+        let _ = attached_now.insert(tid)
+    }
+    for snap in tabs {
+        let _ = seen.insert(snap.tab_id)
+        on_tab_upsert(mut b, snap, true, now_ms, mut out)
+    }
+    let existing_ids: Vec<i64> = []
+    for tid in b.tabs.keys_view() { existing_ids.push(tid) }
+    for tid in existing_ids {
+        if !seen.contains(tid) {
+            on_tab_removed(mut b, tid, mut out)
+        }
+    }
+    let reattach_ids: Vec<i64> = []
+    let current_ids: Vec<i64> = []
+    for tid in b.tabs.keys_view() { current_ids.push(tid) }
+    for tid in current_ids {
+        if b.tabs.remove(tid) is .Some(tab) {
+            let t = tab
+            let was_attached = t.attached
+            t.attached = attached_now.contains(tid)
+            t.attaching = false
+            let needs_reattach = was_attached && !t.attached && has_session_holders(b, tid)
+            b.tabs.insert(tid, move t)
+            if needs_reattach {
+                reattach_ids.push(tid)
+            }
+        }
+    }
+    for tid in reattach_ids {
+        ensure_attached(mut b, tid, .ReattachAfterHello { tab_id: tid }, now_ms, mut out)
+    }
+    sync_grouping(mut b, now_ms, mut out)
+    out.push(.Log { message: "extension connected (tabs=${b.tabs.len()}, version=$version_log)" })
+}
+
+// ---- Downstream (CDP client) lifecycle --------------------------------------
+
+/// Registers a downstream CDP WebSocket connection and returns its connection id.
+pub fn RelayBridge.cdp_connected(mut b: RelayBridge, mut out: Vec<BridgeAction>) -> u64 {
+    b.conn_seq += 1
+    let id = b.conn_seq
+    b.conns.insert(id, CdpConnection {
+        id,
+        discover: false,
+        auto_attach: false,
+        sessions: Map.new(),
+        claims: Set.new(),
+    })
+    out.push(.Log { message: "cdp client connected (conn=$id)" })
+    id
+}
+
+/// Cleans up a disconnected downstream CDP client, releasing claims and unused attachments.
+pub fn RelayBridge.cdp_closed(mut b: RelayBridge, conn_id: u64, now_ms: u64, mut out: Vec<BridgeAction>) {
+    let .Some(conn) = b.conns.remove(conn_id) else { return }
+    let touched: Set<i64> = Set.new()
+    for sid in conn.sessions.keys_view() {
+        if conn.sessions.get_view(sid) is .Some(sref) {
+            let _ = touched.insert(sref.tab_id)
+        }
+    }
+    let claimed_tabs: Vec<i64> = []
+    for tid in conn.claims.items_view() {
+        claimed_tabs.push(tid)
+    }
+    for tid in claimed_tabs {
+        sync_tab_grouping(mut b, tid, now_ms, mut out)
+    }
+    for tid in touched.items_view() {
+        if has_session_holders(b, tid) { continue }
+        let should_detach = match b.tabs.remove(tid) {
+            .Some(tab) => {
+                let t = tab
+                let was = t.attached
+                t.attached = false
+                b.tabs.insert(tid, move t)
+                was
+            },
+            .None => false,
+        }
+        if should_detach {
+            let _ = send_rpc_tab_op(mut b, "detach", tid, .FireAndForget, now_ms, mut out)
+        }
+    }
+    out.push(.Log { message: "cdp client closed (conn=$conn_id)" })
+}
+
+/// Handles an incoming JSON text frame from a downstream CDP client.
+pub fn RelayBridge.cdp_message(
+    mut b: RelayBridge,
+    conn_id: u64,
+    raw: str,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    if !b.conns.contains(conn_id) { return }
+    let .Some(cmd) = t3_relay.protocol.parse_cdp_command(raw) else { return }
+    match cmd.session_id {
+        .None => handle_browser_command(mut b, conn_id, cmd, now_ms, mut out),
+        .Some(sid) => {
+            let local_ref: Option<SessionRef> = match b.conns.get_view(conn_id) {
+                .Some(conn) => match conn.sessions.get_view(sid) {
+                    .Some(r) => .Some(SessionRef { kind: r.kind, tab_id: r.tab_id }),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            match local_ref {
+                .Some(sref) => {
+                    match sref.kind {
+                        .Tab => handle_tab_session_command(mut b, conn_id, cmd, sref, mut out),
+                        .Page => forward_to_tab(mut b, conn_id, cmd, sref.tab_id, .None, now_ms, mut out),
+                    }
+                },
+                .None => {
+                    let real_tab: Option<i64> = match b.real_session_tabs.get_view(sid) {
+                        .Some(tid) => .Some(tid.to_owned()),
+                        .None => .None,
+                    }
+                    match real_tab {
+                        .Some(tid) => forward_to_tab(mut b, conn_id, cmd, tid, .Some(sid.clone()), now_ms, mut out),
+                        .None => reply_error(conn_id, cmd.id, .Some(sid.clone()), "Unknown session id $sid", CDP_ERROR_SERVER, mut out),
+                    }
+                },
+            }
+        },
+    }
+}
+
+// ---- Command routing --------------------------------------------------------
+
+fn forward_to_tab(
+    mut b: RelayBridge,
+    conn_id: u64,
+    cmd: t3_relay.protocol.CdpCommand,
+    tab_id: i64,
+    real_session_id: Option<str>,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    // Guard rail: a page session must never take the whole browser down.
+    if cmd.method == "Browser.close" {
+        reply_ok(conn_id, cmd.id, cmd.session_id, "{}", mut out)
+        return
+    }
+    // Relay-private claim: marks the page this connection drives.
+    // Supports both `T3.claimTarget` and legacy `OMP.claimTarget`.
+    if cmd.method == "T3.claimTarget" || cmd.method == "OMP.claimTarget" {
+        claim_tab(mut b, conn_id, tab_id, now_ms, mut out)
+        reply_ok(conn_id, cmd.id, cmd.session_id, "{}", mut out)
+        return
+    }
+    if b.ext_socket_id.is_none() {
+        reply_error(conn_id, cmd.id, cmd.session_id, "relay extension is not connected", CDP_ERROR_SERVER, mut out)
+        return
+    }
+    b.rpc_seq += 1
+    let rpc_id = b.rpc_seq
+    let payload = t3_relay.protocol.encode_rpc_send(rpc_id, tab_id, real_session_id, cmd.method, cmd.params_raw)
+    b.pending_rpc.insert(rpc_id, PendingRpc {
+        op: "send",
+        deadline_ms: now_ms + RPC_TIMEOUT_MS,
+        cont: .ForwardCdp { conn_id, cdp_id: cmd.id, session_id: cmd.session_id.clone() },
+    })
+    out.push(.SendExt { text: payload })
+}
+
+fn handle_tab_session_command(
+    mut b: RelayBridge,
+    conn_id: u64,
+    cmd: t3_relay.protocol.CdpCommand,
+    sref: SessionRef,
+    mut out: Vec<BridgeAction>,
+) {
+    if cmd.method == "Target.setAutoAttach" {
+        let info_opt: Option<t3_relay.protocol.TargetInfo> = match b.tabs.get_view(sref.tab_id) {
+            .Some(tab) => .Some(page_info(tab, true)),
+            .None => .None,
+        }
+        let .Some(info) = info_opt else {
+            reply_error(conn_id, cmd.id, cmd.session_id, "Tab ${sref.tab_id} is gone", CDP_ERROR_SERVER, mut out)
+            return
+        }
+        // Emit before replying: puppeteer counts page children attached before setAutoAttach resolves.
+        let page_session = mint_session(mut b, conn_id, .Page, sref.tab_id)
+        let params = t3_relay.protocol.encode_attached_params(page_session, info)
+        emit_event(conn_id, "Target.attachedToTarget", .Some(params), cmd.session_id, mut out)
+        reply_ok(conn_id, cmd.id, cmd.session_id, "{}", mut out)
+        return
+    }
+    if cmd.method == "Runtime.runIfWaitingForDebugger" {
+        reply_ok(conn_id, cmd.id, cmd.session_id, "{}", mut out)
+        return
+    }
+    if cmd.method == "Target.detachFromTarget" {
+        if t3_relay.protocol.raw_opt_str(cmd.params_raw, "sessionId") is .Some(child_sid) {
+            release_session(mut b, conn_id, child_sid, cmd.session_id, mut out)
+        }
+        reply_ok(conn_id, cmd.id, cmd.session_id, "{}", mut out)
+        return
+    }
+    reply_error(
+        conn_id,
+        cmd.id,
+        cmd.session_id,
+        "'${cmd.method}' is not supported on a tab target",
+        CDP_ERROR_METHOD_NOT_FOUND,
+        mut out,
+    )
+}
+
+fn handle_browser_command(
+    mut b: RelayBridge,
+    conn_id: u64,
+    cmd: t3_relay.protocol.CdpCommand,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    if cmd.method == "Browser.getVersion" {
+        let product = match b.ext_info {
+            .Some(info) => info.browser_version.clone(),
+            .None => "Chrome/unknown",
+        }
+        let ua = match b.ext_info {
+            .Some(info) => info.user_agent.clone(),
+            .None => "",
+        }
+        let res = t3_relay.protocol.encode_browser_version(product, ua)
+        reply_ok(conn_id, cmd.id, .None, res, mut out)
+        return
+    }
+    if cmd.method == "Target.getBrowserContexts" {
+        reply_ok(conn_id, cmd.id, .None, r#"{"browserContextIds":[]}"#, mut out)
+        return
+    }
+    if cmd.method == "Target.getTargets" {
+        let infos: Vec<t3_relay.protocol.TargetInfo> = []
+        for tid in b.tabs.keys_view() {
+            if b.tabs.get_view(tid) is .Some(tab) {
+                if is_eligible(tab) {
+                    infos.push(tab_info(tab, tab.attached))
+                    infos.push(page_info(tab, tab.attached))
+                }
+            }
+        }
+        reply_ok(conn_id, cmd.id, .None, t3_relay.protocol.encode_target_infos_obj(infos), mut out)
+        return
+    }
+    if cmd.method == "Target.setDiscoverTargets" {
+        let enable = t3_relay.protocol.raw_opt_bool(cmd.params_raw, "discover") ?? true
+        if b.conns.remove(conn_id) is .Some(conn) {
+            let c = conn
+            c.discover = enable
+            b.conns.insert(conn_id, move c)
+        }
+        if enable {
+            let tids: Vec<i64> = []
+            for tid in b.tabs.keys_view() { tids.push(tid) }
+            for tid in tids {
+                if b.tabs.remove(tid) is .Some(tab) {
+                    let t = tab
+                    if is_eligible(t) {
+                        t.announced = true
+                        let ti = tab_info(t, t.attached)
+                        let pi = page_info(t, t.attached)
+                        b.tabs.insert(tid, move t)
+                        emit_event(conn_id, "Target.targetCreated", .Some(t3_relay.protocol.encode_target_info_wrap(ti)), .None, mut out)
+                        emit_event(conn_id, "Target.targetCreated", .Some(t3_relay.protocol.encode_target_info_wrap(pi)), .None, mut out)
+                    } else {
+                        b.tabs.insert(tid, move t)
+                    }
+                }
+            }
+        }
+        reply_ok(conn_id, cmd.id, .None, "{}", mut out)
+        return
+    }
+    if cmd.method == "Target.setAutoAttach" {
+        let enable = t3_relay.protocol.raw_opt_bool(cmd.params_raw, "autoAttach") ?? true
+        if b.conns.remove(conn_id) is .Some(conn) {
+            let c = conn
+            c.auto_attach = enable
+            b.conns.insert(conn_id, move c)
+        }
+        if !enable {
+            reply_ok(conn_id, cmd.id, .None, "{}", mut out)
+            return
+        }
+        let eligible_ids: Vec<i64> = []
+        for tid in b.tabs.keys_view() {
+            if b.tabs.get_view(tid) is .Some(tab) {
+                if is_eligible(tab) { eligible_ids.push(tid) }
+            }
+        }
+        if eligible_ids.is_empty() {
+            reply_ok(conn_id, cmd.id, .None, "{}", mut out)
+            return
+        }
+        b.batch_seq += 1
+        let batch_id = b.batch_seq
+        let total = eligible_ids.len()
+        b.auto_attach_batches.insert(batch_id, AutoAttachBatch {
+            conn_id,
+            cdp_id: cmd.id,
+            session_id: .None,
+            tab_ids: eligible_ids.clone(),
+            remaining: total,
+        })
+        for tid in eligible_ids {
+            ensure_attached(mut b, tid, .AutoAttachBatch { batch_id }, now_ms, mut out)
+        }
+        return
+    }
+    if cmd.method == "Target.attachToTarget" {
+        let raw_tid = t3_relay.protocol.raw_opt_str(cmd.params_raw, "targetId")
+        let parsed_opt: Option<SessionRef> = match raw_tid {
+            .Some(s) => parse_target_id(s),
+            .None => .None,
+        }
+        let .Some(parsed) = parsed_opt else {
+            let shown = raw_tid ?? "undefined"
+            reply_error(conn_id, cmd.id, .None, "No target with id $shown", CDP_ERROR_SERVER, mut out)
+            return
+        }
+        if !b.tabs.contains(parsed.tab_id) {
+            let shown = raw_tid ?? "undefined"
+            reply_error(conn_id, cmd.id, .None, "No target with id $shown", CDP_ERROR_SERVER, mut out)
+            return
+        }
+        ensure_attached(
+            mut b,
+            parsed.tab_id,
+            .SingleAttach { conn_id, cdp_id: cmd.id, session_id: .None, kind: parsed.kind, tab_id: parsed.tab_id },
+            now_ms,
+            mut out,
+        )
+        return
+    }
+    if cmd.method == "Target.detachFromTarget" {
+        if t3_relay.protocol.raw_opt_str(cmd.params_raw, "sessionId") is .Some(sid) {
+            release_session(mut b, conn_id, sid, .None, mut out)
+        }
+        reply_ok(conn_id, cmd.id, .None, "{}", mut out)
+        return
+    }
+    if cmd.method == "Target.createTarget" {
+        let raw_url = t3_relay.protocol.raw_opt_str(cmd.params_raw, "url")
+        let url = match raw_url {
+            .Some(u) if !u.is_empty() => u,
+            _ => "about:blank",
+        }
+        if b.ext_socket_id.is_none() {
+            reply_error(conn_id, cmd.id, .None, "relay extension is not connected", CDP_ERROR_SERVER, mut out)
+            return
+        }
+        b.rpc_seq += 1
+        let rpc_id = b.rpc_seq
+        let payload = t3_relay.protocol.encode_rpc_create_tab(rpc_id, url)
+        b.pending_rpc.insert(rpc_id, PendingRpc {
+            op: "createTab",
+            deadline_ms: now_ms + RPC_TIMEOUT_MS,
+            cont: .CreateTab { conn_id, cdp_id: cmd.id, session_id: .None },
+        })
+        out.push(.SendExt { text: payload })
+        return
+    }
+    if cmd.method == "Target.closeTarget" {
+        let raw_tid = t3_relay.protocol.raw_opt_str(cmd.params_raw, "targetId")
+        let parsed_opt: Option<SessionRef> = match raw_tid {
+            .Some(s) => parse_target_id(s),
+            .None => .None,
+        }
+        let .Some(parsed) = parsed_opt else {
+            let shown = raw_tid ?? "undefined"
+            reply_error(conn_id, cmd.id, .None, "No target with id $shown", CDP_ERROR_SERVER, mut out)
+            return
+        }
+        if !send_rpc_tab_op(
+            mut b,
+            "removeTab",
+            parsed.tab_id,
+            .CloseTab { conn_id, cdp_id: cmd.id, session_id: .None },
+            now_ms,
+            mut out,
+        ) {
+            reply_error(conn_id, cmd.id, .None, "relay extension is not connected", CDP_ERROR_SERVER, mut out)
+        }
+        return
+    }
+    if cmd.method == "Target.activateTarget" {
+        let raw_tid = t3_relay.protocol.raw_opt_str(cmd.params_raw, "targetId")
+        let parsed_opt: Option<SessionRef> = match raw_tid {
+            .Some(s) => parse_target_id(s),
+            .None => .None,
+        }
+        let .Some(parsed) = parsed_opt else {
+            reply_ok(conn_id, cmd.id, .None, "{}", mut out)
+            return
+        }
+        if !send_rpc_tab_op(
+            mut b,
+            "activateTab",
+            parsed.tab_id,
+            .ActivateTab { conn_id, cdp_id: cmd.id, session_id: .None },
+            now_ms,
+            mut out,
+        ) {
+            reply_error(conn_id, cmd.id, .None, "relay extension is not connected", CDP_ERROR_SERVER, mut out)
+        }
+        return
+    }
+    if cmd.method == "Target.getTargetInfo" {
+        let raw_tid = t3_relay.protocol.raw_opt_str(cmd.params_raw, "targetId")
+        let parsed_opt: Option<SessionRef> = match raw_tid {
+            .Some(s) => parse_target_id(s),
+            .None => .None,
+        }
+        if parsed_opt is .Some(parsed) {
+            if b.tabs.get_view(parsed.tab_id) is .Some(tab) {
+                let info = match parsed.kind {
+                    .Tab => tab_info(tab, tab.attached),
+                    .Page => page_info(tab, tab.attached),
+                }
+                reply_ok(conn_id, cmd.id, .None, t3_relay.protocol.encode_target_info_wrap(info), mut out)
+                return
+            }
+        }
+        let browser_info = t3_relay.protocol.TargetInfo {
+            target_id: "relay-browser",
+            target_type: "browser",
+            title: "",
+            url: "",
+            attached: true,
+            can_access_opener: false,
+        }
+        reply_ok(conn_id, cmd.id, .None, t3_relay.protocol.encode_target_info_wrap(browser_info), mut out)
+        return
+    }
+    if cmd.method == "Browser.close" {
+        out.push(.Log { message: "refusing Browser.close from downstream client (conn=$conn_id)" })
+        reply_ok(conn_id, cmd.id, .None, "{}", mut out)
+        return
+    }
+    if cmd.method == "Browser.setDownloadBehavior" {
+        reply_ok(conn_id, cmd.id, .None, "{}", mut out)
+        return
+    }
+    if cmd.method == "Target.createBrowserContext" {
+        reply_error(conn_id, cmd.id, .None, "Browser contexts are not supported by t3-relay", CDP_ERROR_SERVER, mut out)
+        return
+    }
+    reply_error(conn_id, cmd.id, .None, "'${cmd.method}' wasn't found", CDP_ERROR_METHOD_NOT_FOUND, mut out)
+}
+
+// ---- RPC completion dispatch ------------------------------------------------
+
+fn complete_rpc_ok(
+    mut b: RelayBridge,
+    cont: RpcCont,
+    result_raw: Option<str>,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    match cont {
+        .AttachTab { tab_id } => {
+            if b.tabs.remove(tab_id) is .Some(tab) {
+                let t = tab
+                t.attached = true
+                t.attaching = false
+                b.tabs.insert(tab_id, move t)
+            }
+            resolve_attach_waiters(mut b, tab_id, true, now_ms, mut out)
+        },
+        .ForwardCdp { conn_id, cdp_id, session_id } => {
+            if b.conns.contains(conn_id) {
+                let raw = result_raw ?? "{}"
+                let res = if raw == "null" { "{}" } else { raw }
+                reply_ok(conn_id, cdp_id, session_id, res, mut out)
+            }
+        },
+        .CreateTab { conn_id, cdp_id, session_id } => {
+            let .Some(snap) = t3_relay.protocol.parse_create_tab_result(result_raw) else {
+                if b.conns.contains(conn_id) {
+                    reply_error(conn_id, cdp_id, session_id, "malformed createTab result", CDP_ERROR_SERVER, mut out)
+                }
+                return
+            }
+            let tid = snap.tab_id
+            on_tab_upsert(mut b, snap, false, now_ms, mut out)
+            claim_tab(mut b, conn_id, tid, now_ms, mut out)
+            if b.conns.contains(conn_id) {
+                reply_ok(conn_id, cdp_id, session_id, t3_relay.protocol.encode_target_id_obj(page_target_id(tid)), mut out)
+            }
+        },
+        .CloseTab { conn_id, cdp_id, session_id } => {
+            if b.conns.contains(conn_id) {
+                reply_ok(conn_id, cdp_id, session_id, r#"{"success":true}"#, mut out)
+            }
+        },
+        .ActivateTab { conn_id, cdp_id, session_id } => {
+            if b.conns.contains(conn_id) {
+                reply_ok(conn_id, cdp_id, session_id, "{}", mut out)
+            }
+        },
+        .GroupBatch { tab_ids } => {
+            let grouped = t3_relay.protocol.parse_group_result(result_raw)
+            for tid in tab_ids {
+                if b.tabs.remove(tid) is .Some(tab) {
+                    let t = tab
+                    t.grouping = false
+                    if grouped.get_view(tid) is .Some(gid) {
+                        t.grouped = true
+                        t.relay_group_id = .Some(gid.to_owned())
+                    }
+                    b.tabs.insert(tid, move t)
+                }
+            }
+            b.group_draining = false
+            drain_group_queue(mut b, now_ms, mut out)
+        },
+        .FireAndForget => (),
+    }
+}
+
+fn complete_rpc_err(
+    mut b: RelayBridge,
+    cont: RpcCont,
+    err_msg: str,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    match cont {
+        .AttachTab { tab_id } => {
+            out.push(.Log { message: "attach failed (tab=$tab_id): $err_msg" })
+            if b.tabs.remove(tab_id) is .Some(tab) {
+                let t = tab
+                t.attaching = false
+                t.banned = true
+                b.tabs.insert(tab_id, move t)
+            }
+            resolve_attach_waiters(mut b, tab_id, false, now_ms, mut out)
+        },
+        .ForwardCdp { conn_id, cdp_id, session_id } => {
+            if b.conns.contains(conn_id) {
+                reply_error(conn_id, cdp_id, session_id, err_msg, CDP_ERROR_SERVER, mut out)
+            }
+        },
+        .CreateTab { conn_id, cdp_id, session_id } => {
+            if b.conns.contains(conn_id) {
+                reply_error(conn_id, cdp_id, session_id, err_msg, CDP_ERROR_SERVER, mut out)
+            }
+        },
+        .CloseTab { conn_id, cdp_id, session_id } => {
+            if b.conns.contains(conn_id) {
+                reply_error(conn_id, cdp_id, session_id, err_msg, CDP_ERROR_SERVER, mut out)
+            }
+        },
+        .ActivateTab { conn_id, cdp_id, session_id } => {
+            if b.conns.contains(conn_id) {
+                reply_error(conn_id, cdp_id, session_id, err_msg, CDP_ERROR_SERVER, mut out)
+            }
+        },
+        .GroupBatch { tab_ids } => {
+            out.push(.Log { message: "tab grouping failed: $err_msg" })
+            for tid in tab_ids {
+                if b.tabs.remove(tid) is .Some(tab) {
+                    let t = tab
+                    t.grouping = false
+                    b.tabs.insert(tid, move t)
+                }
+            }
+            b.group_draining = false
+            if b.ext_socket_id.is_some() {
+                drain_group_queue(mut b, now_ms, mut out)
+            }
+        },
+        .FireAndForget => (),
+    }
+}
+
+// ---- Extension events -------------------------------------------------------
+
+fn on_cdp_event(
+    mut b: RelayBridge,
+    tab_id: i64,
+    source_session_id: Option<str>,
+    method: str,
+    params_raw: Option<str>,
+    mut out: Vec<BridgeAction>,
+) {
+    if !b.tabs.contains(tab_id) { return }
+    if method == "Target.attachedToTarget" {
+        if t3_relay.protocol.raw_opt_str(params_raw, "sessionId") is .Some(child) {
+            if b.tabs.remove(tab_id) is .Some(tab) {
+                let t = tab
+                let _ = t.real_sessions.insert(child.clone())
+                b.tabs.insert(tab_id, move t)
+            }
+            b.real_session_tabs.insert(child, tab_id)
+        }
+    } else if method == "Target.detachedFromTarget" {
+        if t3_relay.protocol.raw_opt_str(params_raw, "sessionId") is .Some(child) {
+            if b.tabs.remove(tab_id) is .Some(tab) {
+                let t = tab
+                let _ = t.real_sessions.remove(child)
+                b.tabs.insert(tab_id, move t)
+            }
+            let _ = b.real_session_tabs.remove(child)
+        }
+    }
+    let conn_ids: Vec<u64> = []
+    for cid in b.conns.keys_view() { conn_ids.push(cid) }
+    match source_session_id {
+        .Some(src_sid) => {
+            let payload = t3_relay.protocol.encode_cdp_event(.Some(src_sid.clone()), method, params_raw)
+            for cid in conn_ids {
+                if b.conns.get_view(cid) is .Some(conn) {
+                    if !sessions_for_tab(conn, tab_id, .Some(.Page)).is_empty() {
+                        out.push(.SendCdp { conn_id: cid, text: payload.clone() })
+                    }
+                }
+            }
+        },
+        .None => {
+            for cid in conn_ids {
+                let page_sessions: Vec<str> = match b.conns.get_view(cid) {
+                    .Some(conn) => sessions_for_tab(conn, tab_id, .Some(.Page)),
+                    .None => [],
+                }
+                for ps in page_sessions {
+                    let payload = t3_relay.protocol.encode_cdp_event(.Some(ps.clone()), method, params_raw)
+                    out.push(.SendCdp { conn_id: cid, text: payload })
+                }
+            }
+        },
+    }
+}
+
+fn on_tab_detached(
+    mut b: RelayBridge,
+    tab_id: i64,
+    reason: str,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    let .Some(tab) = b.tabs.remove(tab_id) else { return }
+    out.push(.Log { message: "tab detached (tab=$tab_id, reason=$reason)" })
+    let t = tab
+    t.attached = false
+    t.attaching = false
+    t.banned = true
+    b.tabs.insert(tab_id, move t)
+    sync_tab_grouping(mut b, tab_id, now_ms, mut out)
+    retract_tab(mut b, tab_id, mut out)
+}
+
+fn on_tab_removed(mut b: RelayBridge, tab_id: i64, mut out: Vec<BridgeAction>) {
+    if !b.tabs.contains(tab_id) { return }
+    retract_tab(mut b, tab_id, mut out)
+    let _ = b.tabs.remove(tab_id)
+    let conn_ids: Vec<u64> = []
+    for cid in b.conns.keys_view() { conn_ids.push(cid) }
+    for cid in conn_ids {
+        if b.conns.remove(cid) is .Some(conn) {
+            let c = conn
+            let _ = c.claims.remove(tab_id)
+            b.conns.insert(cid, move c)
+        }
+    }
+}
+
+fn on_tab_upsert(
+    mut b: RelayBridge,
+    snap: t3_relay.protocol.TabSnapshot,
+    silent: bool,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    let tid = snap.tab_id
+    match b.tabs.remove(tid) {
+        .None => {
+            b.tabs.insert(tid, tab_state_from_snapshot(snap))
+        },
+        .Some(prev) => {
+            let t = prev
+            if t.url != snap.url { t.banned = false }
+            // User dragging tab out of the relay group is a permanent opt-out.
+            if t.grouped {
+                if t.relay_group_id is .Some(rgid) {
+                    if snap.group_id != rgid {
+                        t.grouped = false
+                        t.group_opt_out = true
+                    }
+                }
+            }
+            t.url = snap.url.clone()
+            t.title = snap.title.clone()
+            t.active = snap.active
+            t.window_id = snap.window_id
+            t.pinned = snap.pinned
+            t.group_id = snap.group_id
+            b.tabs.insert(tid, move t)
+        },
+    }
+    if silent { return }
+    sync_tab_grouping(mut b, tid, now_ms, mut out)
+
+    let (eligible, was_announced, attached) = match b.tabs.get_view(tid) {
+        .Some(tab) => (is_eligible(tab), tab.announced, tab.attached),
+        .None => return,
+    }
+    if eligible && !was_announced {
+        let (ti, pi) = match b.tabs.remove(tid) {
+            .Some(tab) => {
+                let t = tab
+                t.announced = true
+                let ti_v = tab_info(t, t.attached)
+                let pi_v = page_info(t, t.attached)
+                b.tabs.insert(tid, move t)
+                (ti_v, pi_v)
+            },
+            .None => return,
+        }
+        let ti_json = t3_relay.protocol.encode_target_info_wrap(ti)
+        let pi_json = t3_relay.protocol.encode_target_info_wrap(pi)
+        let auto_conns: Vec<u64> = []
+        for cid in b.conns.keys_view() {
+            if b.conns.get_view(cid) is .Some(conn) {
+                if conn.discover {
+                    emit_event(cid, "Target.targetCreated", .Some(ti_json.clone()), .None, mut out)
+                    emit_event(cid, "Target.targetCreated", .Some(pi_json.clone()), .None, mut out)
+                }
+                if conn.auto_attach {
+                    auto_conns.push(cid)
+                }
+            }
+        }
+        for cid in auto_conns {
+            ensure_attached(mut b, tid, .AutoAttachNewTab { conn_id: cid, tab_id: tid }, now_ms, mut out)
+        }
+        return
+    }
+    if !eligible && was_announced {
+        retract_tab(mut b, tid, mut out)
+        return
+    }
+    if eligible && was_announced {
+        let (ti, pi) = match b.tabs.get_view(tid) {
+            .Some(tab) => (tab_info(tab, attached), page_info(tab, attached)),
+            .None => return,
+        }
+        let ti_json = t3_relay.protocol.encode_target_info_wrap(ti)
+        let pi_json = t3_relay.protocol.encode_target_info_wrap(pi)
+        for cid in b.conns.keys_view() {
+            if b.conns.get_view(cid) is .Some(conn) {
+                if conn.discover {
+                    emit_event(cid, "Target.targetInfoChanged", .Some(ti_json.clone()), .None, mut out)
+                    emit_event(cid, "Target.targetInfoChanged", .Some(pi_json.clone()), .None, mut out)
+                }
+            }
+        }
+    }
+}
+
+// ---- Tab claiming & serialized grouping -------------------------------------
+
+fn claim_tab(mut b: RelayBridge, conn_id: u64, tab_id: i64, now_ms: u64, mut out: Vec<BridgeAction>) {
+    if !b.tabs.contains(tab_id) { return }
+    if b.conns.remove(conn_id) is .Some(conn) {
+        let c = conn
+        if c.claims.insert(tab_id) {
+            out.push(.Log { message: "tab claimed (conn=$conn_id, tab=$tab_id)" })
+        }
+        b.conns.insert(conn_id, move c)
+    }
+    sync_tab_grouping(mut b, tab_id, now_ms, mut out)
+}
+
+fn is_claimed(b: RelayBridge, tab_id: i64) -> bool {
+    for cid in b.conns.keys_view() {
+        if b.conns.get_view(cid) is .Some(conn) {
+            if conn.claims.contains(tab_id) { return true }
+        }
+    }
+    false
+}
+
+fn is_group_worthy(b: RelayBridge, tab: TabState) -> bool {
+    if !is_claimed(b, tab.tab_id) || !is_eligible(tab) || tab.pinned || tab.group_opt_out {
+        return false
+    }
+    tab.grouped || tab.group_id == -1
+}
+
+fn sync_grouping(mut b: RelayBridge, now_ms: u64, mut out: Vec<BridgeAction>) {
+    if b.group.is_none() { return }
+    let worthy: Vec<i64> = []
+    for tid in b.tabs.keys_view() {
+        if b.tabs.get_view(tid) is .Some(tab) {
+            if is_group_worthy(b, tab) && !tab.grouped && !tab.grouping {
+                worthy.push(tid)
+            }
+        }
+    }
+    if !worthy.is_empty() {
+        request_group(mut b, worthy, now_ms, mut out)
+    }
+}
+
+fn sync_tab_grouping(mut b: RelayBridge, tab_id: i64, now_ms: u64, mut out: Vec<BridgeAction>) {
+    if b.group.is_none() { return }
+    let (worthy, already_grouped, already_grouping) = match b.tabs.get_view(tab_id) {
+        .Some(tab) => (is_group_worthy(b, tab), tab.grouped, tab.grouping),
+        .None => return,
+    }
+    if worthy {
+        if !already_grouped && !already_grouping {
+            request_group(mut b, [tab_id], now_ms, mut out)
+        }
+        return
+    }
+    if already_grouped {
+        if b.tabs.remove(tab_id) is .Some(tab) {
+            let t = tab
+            t.grouped = false
+            t.relay_group_id = .None
+            b.tabs.insert(tab_id, move t)
+        }
+        if b.ext_socket_id.is_some() {
+            b.rpc_seq += 1
+            let rpc_id = b.rpc_seq
+            let payload = t3_relay.protocol.encode_rpc_ungroup(rpc_id, [tab_id])
+            b.pending_rpc.insert(rpc_id, PendingRpc {
+                op: "ungroup",
+                deadline_ms: now_ms + RPC_TIMEOUT_MS,
+                cont: .FireAndForget,
+            })
+            out.push(.SendExt { text: payload })
+        }
+    }
+}
+
+fn request_group(mut b: RelayBridge, tab_ids: Vec<i64>, now_ms: u64, mut out: Vec<BridgeAction>) {
+    if b.group.is_none() { return }
+    for tid in tab_ids {
+        if b.tabs.remove(tid) is .Some(tab) {
+            let t = tab
+            t.grouping = true
+            b.tabs.insert(tid, move t)
+            b.group_queue.push(tid)
+        }
+    }
+    if !b.group_draining {
+        drain_group_queue(mut b, now_ms, mut out)
+    }
+}
+
+fn drain_group_queue(mut b: RelayBridge, now_ms: u64, mut out: Vec<BridgeAction>) {
+    let .Some(grp) = b.group else { return }
+    if b.group_draining || b.group_queue.is_empty() { return }
+    let batch = std.mem.replace(mut b.group_queue, [])
+    if b.ext_socket_id.is_none() {
+        for tid in batch {
+            if b.tabs.remove(tid) is .Some(tab) {
+                let t = tab
+                t.grouping = false
+                b.tabs.insert(tid, move t)
+            }
+        }
+        return
+    }
+    b.group_draining = true
+    b.rpc_seq += 1
+    let rpc_id = b.rpc_seq
+    let payload = t3_relay.protocol.encode_rpc_group(rpc_id, batch, grp.title, grp.color)
+    b.pending_rpc.insert(rpc_id, PendingRpc {
+        op: "group",
+        deadline_ms: now_ms + RPC_TIMEOUT_MS,
+        cont: .GroupBatch { tab_ids: batch },
+    })
+    out.push(.SendExt { text: payload })
+}
+
+// ---- Session & attach bookkeeping -------------------------------------------
+
+fn retract_tab(mut b: RelayBridge, tab_id: i64, mut out: Vec<BridgeAction>) {
+    let was_announced = match b.tabs.remove(tab_id) {
+        .Some(tab) => {
+            let t = tab
+            for rs in t.real_sessions.items_view() {
+                let _ = b.real_session_tabs.remove(rs)
+            }
+            t.real_sessions = Set.new()
+            let ann = t.announced
+            t.announced = false
+            b.tabs.insert(tab_id, move t)
+            ann
+        },
+        .None => return,
+    }
+    let conn_ids: Vec<u64> = []
+    for cid in b.conns.keys_view() { conn_ids.push(cid) }
+    for cid in conn_ids {
+        let .Some(conn) = b.conns.remove(cid) else { continue }
+        let c = conn
+        let tab_sessions = sessions_for_tab(c, tab_id, .Some(.Tab))
+        let page_sessions = sessions_for_tab(c, tab_id, .Some(.Page))
+        let parent_sid: Option<str> = if !tab_sessions.is_empty() { .Some(tab_sessions[0].clone()) } else { .None }
+        for ps in page_sessions {
+            let _ = c.sessions.remove(ps)
+            let params = t3_relay.protocol.encode_detached_params(ps, page_target_id(tab_id))
+            emit_event(cid, "Target.detachedFromTarget", .Some(params), parent_sid, mut out)
+        }
+        for ts in tab_sessions {
+            let _ = c.sessions.remove(ts)
+            let params = t3_relay.protocol.encode_detached_params(ts, tab_target_id(tab_id))
+            emit_event(cid, "Target.detachedFromTarget", .Some(params), .None, mut out)
+        }
+        if c.discover && was_announced {
+            emit_event(cid, "Target.targetDestroyed", .Some(t3_relay.protocol.encode_target_id_obj(page_target_id(tab_id))), .None, mut out)
+            emit_event(cid, "Target.targetDestroyed", .Some(t3_relay.protocol.encode_target_id_obj(tab_target_id(tab_id))), .None, mut out)
+        }
+        b.conns.insert(cid, move c)
+    }
+}
+
+fn mint_session(mut b: RelayBridge, conn_id: u64, kind: SessionKind, tab_id: i64) -> str {
+    b.session_seq += 1
+    let prefix = match kind {
+        .Tab => "ST",
+        .Page => "SP",
+    }
+    let sid = "$prefix$tab_id.$conn_id.${b.session_seq}"
+    if b.conns.remove(conn_id) is .Some(conn) {
+        let c = conn
+        c.sessions.insert(sid.clone(), SessionRef { kind, tab_id })
+        b.conns.insert(conn_id, move c)
+    }
+    sid
+}
+
+fn release_session(
+    mut b: RelayBridge,
+    conn_id: u64,
+    session_id: str,
+    parent_session_id: Option<str>,
+    mut out: Vec<BridgeAction>,
+) {
+    let .Some(conn) = b.conns.remove(conn_id) else { return }
+    let c = conn
+    let removed = c.sessions.remove(session_id)
+    b.conns.insert(conn_id, move c)
+    if removed is .Some(sref) {
+        let target_id = match sref.kind {
+            .Tab => tab_target_id(sref.tab_id),
+            .Page => page_target_id(sref.tab_id),
+        }
+        let params = t3_relay.protocol.encode_detached_params(session_id, target_id)
+        emit_event(conn_id, "Target.detachedFromTarget", .Some(params), parent_session_id, mut out)
+    }
+}
+
+fn has_session_holders(b: RelayBridge, tab_id: i64) -> bool {
+    for cid in b.conns.keys_view() {
+        if b.conns.get_view(cid) is .Some(conn) {
+            if !sessions_for_tab(conn, tab_id, .None).is_empty() { return true }
+        }
+    }
+    false
+}
+
+fn emit_tab_attached(mut b: RelayBridge, conn_id: u64, tab_id: i64, mut out: Vec<BridgeAction>) {
+    let already_has = match b.conns.get_view(conn_id) {
+        .Some(conn) => !sessions_for_tab(conn, tab_id, .Some(.Tab)).is_empty(),
+        .None => return,
+    }
+    if already_has { return }
+    let info_opt: Option<t3_relay.protocol.TargetInfo> = match b.tabs.get_view(tab_id) {
+        .Some(tab) => .Some(tab_info(tab, true)),
+        .None => .None,
+    }
+    let .Some(info) = info_opt else { return }
+    let sid = mint_session(mut b, conn_id, .Tab, tab_id)
+    let params = t3_relay.protocol.encode_attached_params(sid, info)
+    emit_event(conn_id, "Target.attachedToTarget", .Some(params), .None, mut out)
+}
+
+fn ensure_attached(
+    mut b: RelayBridge,
+    tab_id: i64,
+    move waiter: AttachWaiter,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    let (attached, banned, attaching) = match b.tabs.get_view(tab_id) {
+        .Some(tab) => (tab.attached, tab.banned, tab.attaching),
+        .None => {
+            deliver_attach_waiter(mut b, move waiter, false, now_ms, mut out)
+            return
+        },
+    }
+    if attached {
+        deliver_attach_waiter(mut b, move waiter, true, now_ms, mut out)
+        return
+    }
+    if banned || b.ext_socket_id.is_none() {
+        deliver_attach_waiter(mut b, move waiter, false, now_ms, mut out)
+        return
+    }
+    let list = match b.attach_waiters.remove(tab_id) {
+        .Some(prev) => prev,
+        .None => [],
+    }
+    list.push(move waiter)
+    b.attach_waiters.insert(tab_id, move list)
+    if attaching { return }
+    if b.tabs.remove(tab_id) is .Some(tab) {
+        let t = tab
+        t.attaching = true
+        b.tabs.insert(tab_id, move t)
+    }
+    let _ = send_rpc_tab_op(mut b, "attach", tab_id, .AttachTab { tab_id }, now_ms, mut out)
+}
+
+fn resolve_attach_waiters(
+    mut b: RelayBridge,
+    tab_id: i64,
+    ok: bool,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    let .Some(waiters) = b.attach_waiters.remove(tab_id) else { return }
+    for w in move waiters {
+        deliver_attach_waiter(mut b, move w, ok, now_ms, mut out)
+    }
+}
+
+fn deliver_attach_waiter(
+    mut b: RelayBridge,
+    move waiter: AttachWaiter,
+    ok: bool,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    match waiter {
+        .AutoAttachBatch { batch_id } => {
+            let .Some(batch) = b.auto_attach_batches.remove(batch_id) else { return }
+            let cur = batch
+            if cur.remaining > 0 { cur.remaining -= 1 }
+            if cur.remaining > 0 {
+                b.auto_attach_batches.insert(batch_id, move cur)
+                return
+            }
+            for tid in cur.tab_ids {
+                let is_att = match b.tabs.get_view(tid) {
+                    .Some(tab) => tab.attached,
+                    .None => false,
+                }
+                if !is_att {
+                    retract_tab(mut b, tid, mut out)
+                } else if b.conns.contains(cur.conn_id) {
+                    emit_tab_attached(mut b, cur.conn_id, tid, mut out)
+                }
+            }
+            if b.conns.contains(cur.conn_id) {
+                reply_ok(cur.conn_id, cur.cdp_id, cur.session_id, "{}", mut out)
+            }
+        },
+        .SingleAttach { conn_id, cdp_id, session_id, kind, tab_id } => {
+            if !b.conns.contains(conn_id) { return }
+            let url = match b.tabs.get_view(tab_id) {
+                .Some(tab) => tab.url.clone(),
+                .None => "",
+            }
+            if !ok {
+                reply_error(conn_id, cdp_id, session_id, "Cannot attach to tab $tab_id ($url)", CDP_ERROR_SERVER, mut out)
+                return
+            }
+            let info_opt: Option<t3_relay.protocol.TargetInfo> = match b.tabs.get_view(tab_id) {
+                .Some(tab) => match kind {
+                    .Tab => .Some(tab_info(tab, true)),
+                    .Page => .Some(page_info(tab, true)),
+                },
+                .None => .None,
+            }
+            let .Some(info) = info_opt else {
+                reply_error(conn_id, cdp_id, session_id, "Tab $tab_id is gone", CDP_ERROR_SERVER, mut out)
+                return
+            }
+            let minted = mint_session(mut b, conn_id, kind, tab_id)
+            let params = t3_relay.protocol.encode_attached_params(minted, info)
+            emit_event(conn_id, "Target.attachedToTarget", .Some(params), .None, mut out)
+            reply_ok(conn_id, cdp_id, session_id, t3_relay.protocol.encode_session_id_obj(minted), mut out)
+        },
+        .AutoAttachNewTab { conn_id, tab_id } => {
+            if ok && b.conns.contains(conn_id) {
+                emit_tab_attached(mut b, conn_id, tab_id, mut out)
+            }
+        },
+        .ReattachAfterHello { tab_id } => {
+            if !ok {
+                on_tab_detached(mut b, tab_id, "reattach_failed", now_ms, mut out)
+            }
+        },
+    }
+}
+
+// ---- Plumbing ---------------------------------------------------------------
+
+fn send_rpc_tab_op(
+    mut b: RelayBridge,
+    op: str,
+    tab_id: i64,
+    move cont: RpcCont,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) -> bool {
+    if b.ext_socket_id.is_none() { return false }
+    b.rpc_seq += 1
+    let rpc_id = b.rpc_seq
+    let payload = t3_relay.protocol.encode_rpc_tab_op(rpc_id, op, tab_id)
+    b.pending_rpc.insert(rpc_id, PendingRpc {
+        op: op.clone(),
+        deadline_ms: now_ms + RPC_TIMEOUT_MS,
+        cont,
+    })
+    out.push(.SendExt { text: payload })
+    true
+}
+
+fn reply_ok(conn_id: u64, id: i64, session_id: Option<str>, result_raw: str, mut out: Vec<BridgeAction>) {
+    out.push(.SendCdp {
+        conn_id,
+        text: t3_relay.protocol.encode_cdp_reply(id, session_id, result_raw),
+    })
+}
+
+fn reply_error(
+    conn_id: u64,
+    id: i64,
+    session_id: Option<str>,
+    message: str,
+    code: i64,
+    mut out: Vec<BridgeAction>,
+) {
+    out.push(.SendCdp {
+        conn_id,
+        text: t3_relay.protocol.encode_cdp_error(id, session_id, code, message),
+    })
+}
+
+fn emit_event(
+    conn_id: u64,
+    method: str,
+    params_raw: Option<str>,
+    session_id: Option<str>,
+    mut out: Vec<BridgeAction>,
+) {
+    out.push(.SendCdp {
+        conn_id,
+        text: t3_relay.protocol.encode_cdp_event(session_id, method, params_raw),
+    })
+}

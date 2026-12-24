@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>T3 Browser Relay settings</title>
+		<style>
+			body {
+				font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+				max-width: 28rem;
+				margin: 2rem auto;
+				padding: 0 1rem;
+				color: #1f2328;
+				line-height: 1.45;
+			}
+			.header {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 0.75rem;
+			}
+			h1 {
+				font-size: 1.35rem;
+				margin: 0;
+			}
+			.pill {
+				display: inline-flex;
+				align-items: center;
+				gap: 0.4rem;
+				font-size: 0.8rem;
+				font-weight: 600;
+				padding: 0.2rem 0.6rem;
+				border-radius: 999px;
+				background: #eaeef2;
+				color: #57606a;
+			}
+			.pill.connected {
+				background: #dafbe1;
+				color: #1a7f37;
+			}
+			.pill.connecting {
+				background: #fff8c5;
+				color: #9a6700;
+			}
+			.dot {
+				width: 0.45rem;
+				height: 0.45rem;
+				border-radius: 50%;
+				background: currentColor;
+			}
+			label {
+				display: block;
+				margin: 1rem 0 0.25rem;
+				font-weight: 600;
+				font-size: 0.9rem;
+			}
+			input {
+				width: 100%;
+				padding: 0.45rem 0.55rem;
+				font: inherit;
+				box-sizing: border-box;
+				border: 1px solid #d0d7de;
+				border-radius: 6px;
+			}
+			.token-row {
+				display: flex;
+				gap: 0.5rem;
+				align-items: center;
+			}
+			.token-row input {
+				flex: 1;
+			}
+			.actions {
+				display: flex;
+				align-items: center;
+				gap: 0.5rem;
+				margin-top: 1.25rem;
+			}
+			button {
+				padding: 0.45rem 1.05rem;
+				font: inherit;
+				border-radius: 6px;
+				border: 1px solid #d0d7de;
+				background: #f6f8fa;
+				cursor: pointer;
+			}
+			button.secondary {
+				padding: 0.45rem 0.7rem;
+				font-size: 0.85rem;
+			}
+			button.primary {
+				background: #1f883d;
+				border-color: #1f883d;
+				color: #ffffff;
+				font-weight: 600;
+			}
+			#status {
+				margin-left: 0.35rem;
+				font-size: 0.9rem;
+				color: #1a7f37;
+			}
+			#status.error {
+				color: #cf222e;
+			}
+			p.hint {
+				color: #57606a;
+				font-size: 0.85rem;
+				margin-top: 0.65rem;
+			}
+			code {
+				background: #f6f8fa;
+				padding: 0.1rem 0.35rem;
+				border-radius: 4px;
+			}
+		</style>
+	</head>
+	<body>
+		<div class="header">
+			<h1>T3 Browser Relay</h1>
+			<span id="conn-pill" class="pill"><span class="dot"></span><span id="conn-text">Checking...</span></span>
+		</div>
+		<p class="hint">
+			Connects Chrome or Helium to a local <code>t3-relay</code> process on <code>127.0.0.1</code>. Values here must
+			match the <code>-p</code> and <code>--token</code> flags passed to <code>t3-relay</code>.
+		</p>
+		<label for="port">Relay port</label>
+		<input id="port" type="number" min="1" max="65535" />
+		<label for="token">Token (optional)</label>
+		<div class="token-row">
+			<input id="token" type="password" autocomplete="off" spellcheck="false" />
+			<button id="toggle-token" class="secondary" type="button">Show</button>
+		</div>
+		<div class="actions">
+			<button id="save" class="primary" type="button">Save</button>
+			<button id="reconnect" class="secondary" type="button">Reconnect</button>
+			<span id="status"></span>
+		</div>
+		<script src="options.js"></script>
+	</body>
+</html>

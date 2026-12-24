@@ -1,0 +1,575 @@
+/// Embedded MV3 Chrome/Helium extension assets for `t3-relay install`.
+///
+/// Generated from `extension/` by `scripts/sync-assets.py` so the native
+/// `t3-relay` binary is completely self-contained and never drifts.
+namespace t3_relay.assets
+
+pub const MANIFEST_JSON: str = r##"{
+	"manifest_version": 3,
+	"name": "T3 Browser Relay",
+	"version": "0.1.0",
+	"description": "Connects your Chrome or Helium tabs to a local t3-relay CDP server.",
+	"permissions": ["debugger", "tabs", "tabGroups", "storage", "alarms"],
+	"background": {
+		"service_worker": "background.js"
+	},
+	"options_page": "options.html",
+	"action": {
+		"default_title": "T3 Browser Relay (click for settings)"
+	}
+}
+"##
+
+pub const BACKGROUND_JS: str = r##"/**
+ * T3 Browser Relay — MV3 service worker (Chrome & Helium).
+ *
+ * Dumb pipe by design: all CDP orchestration lives in the native `t3-relay`
+ * server. This worker:
+ *   1. Maintains a WebSocket connection to `ws://127.0.0.1:<port>/ext`
+ *      (with optional `?token=` auth).
+ *   2. Executes numbered RPCs against `chrome.debugger` / `chrome.tabs` /
+ *      `chrome.tabGroups`.
+ *   3. Streams tab lifecycle and debugger events back to the relay.
+ *
+ * Service-worker lifetime: the open WebSocket plus a 20s ping keeps the worker
+ * alive while connected (Chromium 116+); a `chrome.alarms` tick revives it and
+ * re-dials after Chromium reaps it while disconnected.
+ */
+
+const DEFAULT_PORT = 9224;
+const PING_INTERVAL_MS = 20_000;
+const RECONNECT_MIN_MS = 1_000;
+const RECONNECT_MAX_MS = 10_000;
+const KEEPALIVE_ALARM = "t3-relay-keepalive";
+const GROUP_TITLE_KEY = "t3GroupTitle";
+
+let ws = null;
+let reconnectDelay = RECONNECT_MIN_MS;
+let pingTimer = null;
+let reconnectTimer = null;
+let connectionState = "disconnected"; // "disconnected" | "connecting" | "connected"
+let activePort = DEFAULT_PORT;
+
+async function loadSettings() {
+	const stored = await chrome.storage.local.get({ port: DEFAULT_PORT, token: "" });
+	const port = Number(stored.port);
+	return {
+		port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : DEFAULT_PORT,
+		token: typeof stored.token === "string" ? stored.token : "",
+	};
+}
+
+function snapshot(tab) {
+	if (tab.id === undefined) return null;
+	return {
+		tabId: tab.id,
+		url: tab.url ?? tab.pendingUrl ?? "",
+		title: tab.title ?? "",
+		active: Boolean(tab.active),
+		windowId: tab.windowId,
+		pinned: Boolean(tab.pinned),
+		groupId: typeof tab.groupId === "number" ? tab.groupId : -1,
+	};
+}
+
+/** Title of the active relay tab group; mirrored to session storage for SW restarts. */
+let relayGroupTitle = null;
+
+/**
+ * Serialize group mutations. Chromium's query -> group -> set-title sequence is
+ * not atomic: overlapping runs both miss the untitled group and mint duplicate
+ * groups in the same window.
+ */
+let groupOps = Promise.resolve();
+function enqueueGroupOp(fn) {
+	const result = groupOps.then(fn, fn);
+	groupOps = result.catch(() => {});
+	return result;
+}
+
+/** Move tabs into the per-window relay group, creating or reusing it by title. */
+async function groupTabs(tabIds, title, color) {
+	if (!chrome.tabGroups || typeof chrome.tabs.group !== "function") {
+		return { grouped: {} };
+	}
+	relayGroupTitle = title;
+	void chrome.storage.session.set({ [GROUP_TITLE_KEY]: title }).catch(() => {});
+	const byWindow = new Map();
+	for (const tabId of tabIds) {
+		try {
+			const tab = await chrome.tabs.get(tabId);
+			// Grouping silently unpins; never touch pinned tabs.
+			if (tab.pinned || tab.id === undefined) continue;
+			const bucket = byWindow.get(tab.windowId) ?? [];
+			bucket.push(tab.id);
+			byWindow.set(tab.windowId, bucket);
+		} catch {
+			// Tab already closed.
+		}
+	}
+	const grouped = {};
+	for (const [windowId, ids] of byWindow) {
+		const existing = await chrome.tabGroups.query({ title, windowId });
+		let groupId;
+		if (existing[0]) {
+			groupId = existing[0].id;
+			// Heal duplicate same-title groups left behind by prior races.
+			for (const dupe of existing.slice(1)) {
+				const dupeTabs = await chrome.tabs.query({ groupId: dupe.id });
+				const dupeIds = dupeTabs.map(tab => tab.id).filter(id => id !== undefined);
+				if (dupeIds.length > 0) await chrome.tabs.group({ tabIds: dupeIds, groupId });
+			}
+			await chrome.tabs.group({ tabIds: ids, groupId });
+		} else {
+			groupId = await chrome.tabs.group({ tabIds: ids });
+		}
+		await chrome.tabGroups.update(groupId, { title, color });
+		for (const id of ids) grouped[String(id)] = groupId;
+	}
+	return { grouped };
+}
+
+/** Dissolve every relay-titled group when the relay disconnects. */
+async function restoreGroups() {
+	if (!chrome.tabGroups || typeof chrome.tabs.ungroup !== "function") return;
+	if (!relayGroupTitle) {
+		const stored = await chrome.storage.session.get({ [GROUP_TITLE_KEY]: "" }).catch(() => ({ [GROUP_TITLE_KEY]: "" }));
+		const raw = stored[GROUP_TITLE_KEY];
+		relayGroupTitle = typeof raw === "string" && raw ? raw : null;
+	}
+	if (!relayGroupTitle) return;
+	const groups = await chrome.tabGroups.query({ title: relayGroupTitle }).catch(() => []);
+	for (const group of groups) {
+		const tabs = await chrome.tabs.query({ groupId: group.id }).catch(() => []);
+		const ids = tabs.map(tab => tab.id).filter(id => id !== undefined);
+		if (ids.length > 0) await chrome.tabs.ungroup(ids).catch(() => {});
+	}
+}
+
+function post(msg) {
+	if (ws && ws.readyState === WebSocket.OPEN) {
+		ws.send(JSON.stringify(msg));
+	}
+}
+
+async function setBadge(connected) {
+	try {
+		await chrome.action.setBadgeText({ text: connected ? "on" : "off" });
+		await chrome.action.setBadgeBackgroundColor({ color: connected ? "#1a7f37" : "#8b8b8b" });
+	} catch {
+		// Badge is cosmetic; never break the relay loop.
+	}
+}
+
+async function buildHello() {
+	const [tabs, targets] = await Promise.all([chrome.tabs.query({}), chrome.debugger.getTargets()]);
+	const snapshots = [];
+	for (const tab of tabs) {
+		const snap = snapshot(tab);
+		if (snap) snapshots.push(snap);
+	}
+	const attachedTabIds = [];
+	for (const target of targets) {
+		if (target.attached && target.tabId !== undefined) attachedTabIds.push(target.tabId);
+	}
+	const versionMatch = /Chrome\/[\d.]+/.exec(navigator.userAgent);
+	return {
+		t: "hello",
+		userAgent: navigator.userAgent,
+		browserVersion: versionMatch ? versionMatch[0] : "Chrome/unknown",
+		tabs: snapshots,
+		attachedTabIds,
+	};
+}
+
+async function runRpc(msg) {
+	switch (msg.op) {
+		case "attach":
+			await chrome.debugger.attach({ tabId: msg.tabId }, "1.3");
+			return {};
+		case "detach":
+			await chrome.debugger.detach({ tabId: msg.tabId });
+			return {};
+		case "send":
+			return await chrome.debugger.sendCommand(
+				msg.sessionId ? { tabId: msg.tabId, sessionId: msg.sessionId } : { tabId: msg.tabId },
+				msg.method,
+				msg.params,
+			);
+		case "createTab": {
+			const tab = await chrome.tabs.create({ url: msg.url });
+			const snap = snapshot(tab);
+			if (!snap) throw new Error("created tab has no id");
+			return { tab: snap };
+		}
+		case "removeTab":
+			await chrome.tabs.remove(msg.tabId);
+			return {};
+		case "activateTab": {
+			const tab = await chrome.tabs.get(msg.tabId);
+			await chrome.windows.update(tab.windowId, { focused: true });
+			await chrome.tabs.update(msg.tabId, { active: true });
+			return {};
+		}
+		case "group":
+			return await enqueueGroupOp(() => groupTabs(msg.tabIds, msg.title, msg.color));
+		case "ungroup":
+			if (typeof chrome.tabs.ungroup === "function") {
+				await enqueueGroupOp(() => chrome.tabs.ungroup(msg.tabIds).catch(() => {}));
+			}
+			return {};
+		default:
+			throw new Error(`unknown rpc op: ${String(msg.op)}`);
+	}
+}
+
+function handleRelayMessage(raw) {
+	let msg;
+	try {
+		msg = JSON.parse(raw);
+	} catch {
+		return;
+	}
+	if (!msg || msg.t === "pong") return;
+	if (msg.t !== "rpc") return;
+	void runRpc(msg)
+		.then(result => post({ t: "rpcResult", id: msg.id, ok: true, result: result ?? {} }))
+		.catch(err => {
+			post({
+				t: "rpcResult",
+				id: msg.id,
+				ok: false,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		});
+}
+
+function scheduleReconnect() {
+	if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+	const delay = reconnectDelay;
+	reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
+	reconnectTimer = setTimeout(() => {
+		reconnectTimer = null;
+		void connect();
+	}, delay);
+}
+
+async function connect() {
+	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+	const settings = await loadSettings();
+	activePort = settings.port;
+	connectionState = "connecting";
+	const tokenQuery = settings.token ? `?token=${encodeURIComponent(settings.token)}` : "";
+	const url = `ws://127.0.0.1:${settings.port}/ext${tokenQuery}`;
+	const socket = new WebSocket(url);
+	ws = socket;
+
+	socket.onopen = () => {
+		connectionState = "connected";
+		reconnectDelay = RECONNECT_MIN_MS;
+		void setBadge(true);
+		void buildHello().then(hello => post(hello));
+		if (pingTimer !== null) clearInterval(pingTimer);
+		pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
+	};
+
+	socket.onmessage = event => {
+		if (typeof event.data === "string") handleRelayMessage(event.data);
+	};
+
+	socket.onclose = () => {
+		if (ws !== socket) return;
+		ws = null;
+		connectionState = "disconnected";
+		if (pingTimer !== null) {
+			clearInterval(pingTimer);
+			pingTimer = null;
+		}
+		void setBadge(false);
+		void restoreGroups();
+		scheduleReconnect();
+	};
+
+	socket.onerror = () => {
+		socket.close();
+	};
+}
+
+// ---- event streaming ---------------------------------------------------------
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+	if (source.tabId === undefined) return;
+	post({ t: "cdpEvent", tabId: source.tabId, sessionId: source.sessionId, method, params });
+});
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+	if (source.tabId === undefined) return;
+	post({ t: "detached", tabId: source.tabId, reason });
+});
+
+chrome.tabs.onCreated.addListener(tab => {
+	const snap = snapshot(tab);
+	if (snap) post({ t: "tabCreated", tab: snap });
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {
+	const snap = snapshot(tab);
+	if (snap) post({ t: "tabUpdated", tab: snap });
+});
+
+chrome.tabs.onRemoved.addListener(tabId => {
+	post({ t: "tabRemoved", tabId });
+});
+
+// ---- options page bridge -----------------------------------------------------
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+	if (!msg || typeof msg !== "object") return false;
+	if (msg.type === "getStatus") {
+		sendResponse({ state: connectionState, port: activePort });
+		return false;
+	}
+	if (msg.type === "reconnect") {
+		reconnectDelay = RECONNECT_MIN_MS;
+		if (ws) ws.close();
+		else void connect();
+		sendResponse({ ok: true });
+		return false;
+	}
+	return false;
+});
+
+// ---- lifecycle ---------------------------------------------------------------
+
+chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener(alarm => {
+	if (alarm.name === KEEPALIVE_ALARM) void connect();
+});
+
+chrome.storage.onChanged.addListener((_changes, areaName) => {
+	if (areaName !== "local") return;
+	reconnectDelay = RECONNECT_MIN_MS;
+	if (ws) ws.close();
+	else void connect();
+});
+
+chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());
+chrome.runtime.onInstalled.addListener(() => void connect());
+chrome.runtime.onStartup.addListener(() => void connect());
+
+void connect();
+"##
+
+pub const OPTIONS_HTML: str = r##"<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>T3 Browser Relay settings</title>
+		<style>
+			body {
+				font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+				max-width: 28rem;
+				margin: 2rem auto;
+				padding: 0 1rem;
+				color: #1f2328;
+				line-height: 1.45;
+			}
+			.header {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				gap: 0.75rem;
+			}
+			h1 {
+				font-size: 1.35rem;
+				margin: 0;
+			}
+			.pill {
+				display: inline-flex;
+				align-items: center;
+				gap: 0.4rem;
+				font-size: 0.8rem;
+				font-weight: 600;
+				padding: 0.2rem 0.6rem;
+				border-radius: 999px;
+				background: #eaeef2;
+				color: #57606a;
+			}
+			.pill.connected {
+				background: #dafbe1;
+				color: #1a7f37;
+			}
+			.pill.connecting {
+				background: #fff8c5;
+				color: #9a6700;
+			}
+			.dot {
+				width: 0.45rem;
+				height: 0.45rem;
+				border-radius: 50%;
+				background: currentColor;
+			}
+			label {
+				display: block;
+				margin: 1rem 0 0.25rem;
+				font-weight: 600;
+				font-size: 0.9rem;
+			}
+			input {
+				width: 100%;
+				padding: 0.45rem 0.55rem;
+				font: inherit;
+				box-sizing: border-box;
+				border: 1px solid #d0d7de;
+				border-radius: 6px;
+			}
+			.token-row {
+				display: flex;
+				gap: 0.5rem;
+				align-items: center;
+			}
+			.token-row input {
+				flex: 1;
+			}
+			.actions {
+				display: flex;
+				align-items: center;
+				gap: 0.5rem;
+				margin-top: 1.25rem;
+			}
+			button {
+				padding: 0.45rem 1.05rem;
+				font: inherit;
+				border-radius: 6px;
+				border: 1px solid #d0d7de;
+				background: #f6f8fa;
+				cursor: pointer;
+			}
+			button.secondary {
+				padding: 0.45rem 0.7rem;
+				font-size: 0.85rem;
+			}
+			button.primary {
+				background: #1f883d;
+				border-color: #1f883d;
+				color: #ffffff;
+				font-weight: 600;
+			}
+			#status {
+				margin-left: 0.35rem;
+				font-size: 0.9rem;
+				color: #1a7f37;
+			}
+			#status.error {
+				color: #cf222e;
+			}
+			p.hint {
+				color: #57606a;
+				font-size: 0.85rem;
+				margin-top: 0.65rem;
+			}
+			code {
+				background: #f6f8fa;
+				padding: 0.1rem 0.35rem;
+				border-radius: 4px;
+			}
+		</style>
+	</head>
+	<body>
+		<div class="header">
+			<h1>T3 Browser Relay</h1>
+			<span id="conn-pill" class="pill"><span class="dot"></span><span id="conn-text">Checking...</span></span>
+		</div>
+		<p class="hint">
+			Connects Chrome or Helium to a local <code>t3-relay</code> process on <code>127.0.0.1</code>. Values here must
+			match the <code>-p</code> and <code>--token</code> flags passed to <code>t3-relay</code>.
+		</p>
+		<label for="port">Relay port</label>
+		<input id="port" type="number" min="1" max="65535" />
+		<label for="token">Token (optional)</label>
+		<div class="token-row">
+			<input id="token" type="password" autocomplete="off" spellcheck="false" />
+			<button id="toggle-token" class="secondary" type="button">Show</button>
+		</div>
+		<div class="actions">
+			<button id="save" class="primary" type="button">Save</button>
+			<button id="reconnect" class="secondary" type="button">Reconnect</button>
+			<span id="status"></span>
+		</div>
+		<script src="options.js"></script>
+	</body>
+</html>
+"##
+
+pub const OPTIONS_JS: str = r##"// Options page for T3 Browser Relay (plain JS, shipped as-is).
+const DEFAULT_PORT = 9224;
+const portInput = document.getElementById("port");
+const tokenInput = document.getElementById("token");
+const toggleTokenBtn = document.getElementById("toggle-token");
+const reconnectBtn = document.getElementById("reconnect");
+const connPill = document.getElementById("conn-pill");
+const connText = document.getElementById("conn-text");
+const status = document.getElementById("status");
+
+chrome.storage.local.get({ port: DEFAULT_PORT, token: "" }).then(stored => {
+	portInput.value = String(stored.port);
+	tokenInput.value = String(stored.token);
+});
+
+async function refreshConnectionStatus() {
+	try {
+		const res = await chrome.runtime.sendMessage({ type: "getStatus" });
+		const state = res?.state ?? "disconnected";
+		const port = res?.port ?? DEFAULT_PORT;
+		connPill.className = state === "connected" ? "pill connected" : state === "connecting" ? "pill connecting" : "pill";
+		connText.textContent =
+			state === "connected"
+				? `Connected :${port}`
+				: state === "connecting"
+					? `Connecting :${port}`
+					: `Disconnected :${port}`;
+	} catch {
+		connPill.className = "pill";
+		connText.textContent = "Disconnected";
+	}
+}
+
+void refreshConnectionStatus();
+setInterval(() => void refreshConnectionStatus(), 1500);
+
+toggleTokenBtn.addEventListener("click", () => {
+	const hidden = tokenInput.type === "password";
+	tokenInput.type = hidden ? "text" : "password";
+	toggleTokenBtn.textContent = hidden ? "Hide" : "Show";
+});
+
+reconnectBtn.addEventListener("click", async () => {
+	await chrome.runtime.sendMessage({ type: "reconnect" }).catch(() => {});
+	setTimeout(() => void refreshConnectionStatus(), 250);
+});
+
+document.getElementById("save").addEventListener("click", async () => {
+	const port = Number(portInput.value);
+	if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+		status.className = "error";
+		status.textContent = "invalid port";
+		return;
+	}
+	await chrome.storage.local.set({ port, token: tokenInput.value });
+	status.className = "";
+	status.textContent = "saved";
+	setTimeout(() => void refreshConnectionStatus(), 300);
+	setTimeout(() => {
+		status.textContent = "";
+	}, 1500);
+});
+"##
+
+/// Writes all MV3 extension files to `dir`, creating parent directories as needed.
+pub fn install_extension(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "manifest.json"), MANIFEST_JSON)?
+    std.sys.write_text(std.path.join(dir, "background.js"), BACKGROUND_JS)?
+    std.sys.write_text(std.path.join(dir, "options.html"), OPTIONS_HTML)?
+    std.sys.write_text(std.path.join(dir, "options.js"), OPTIONS_JS)?
+}

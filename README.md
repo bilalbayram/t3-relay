@@ -1,21 +1,71 @@
 # t3-relay
 
-Standalone Chrome / Helium CDP browser relay — bringing back the simple, rock-solid port+token CLI workflow (`t3-relay -p 9224 --token ...`) originally pioneered in OMP Browser Relay, re-engineered in **Blood** (`github.com/anomalyco/blood`) with a companion MV3 Chrome/Helium extension.
+Standalone Chrome / Helium CDP browser relay written in **Blood** (`github.com/anomalyco/blood`) with a companion MV3 extension.
 
-## Goals
+Brings back the explicit, rock-solid port+token CLI workflow (`t3-relay -p 9224 --token ...`) with zero Node/Bun runtime dependencies, compiling to an ~880 KB native binary.
 
-1. **Simple explicit CLI:** `t3-relay serve -p 9224 --token <token>` (or `t3-relay -p 9224 --token <token>`), plus `t3-relay install [--dir ...]`, `t3-relay status`, and `t3-relay stop`.
-2. **Native Blood rewrite:** Server, WebSocket/CDP RPC bridge, token auth, tab-group multiplexing, and daemon/probe lifecycle written in **Blood** (`https://github.com/anomalyco/blood`), compiling to a fast standalone native binary with zero Node/Bun runtime dependency.
-3. **Clean MV3 Chrome / Helium extension:** Load-unpacked extension (`extension/`) that connects directly to `ws://127.0.0.1:<port>` with the configured token — no native-messaging host installer hacks required.
-4. **Agent-ready:** Exposes a clean CLI / MCP / RPC surface so any coding agent (T3 Code, Codex, Claude, Antigravity, etc.) can inspect, drive, screenshot, and record live logged-in tabs in Helium or Chrome.
+## Quick Start
 
-## Reference Implementation
+```sh
+# 1. Build & install the native binary (~/.local/bin/t3-relay) and MV3 extension (~/.t3-relay/extension)
+make install
 
-`reference/omp-browser-relay/` contains an exact snapshot of the pre-native-host port+token OMP Browser Relay from `can1357/oh-my-pi` (`c53b85aaf4`):
+# 2. Load the extension in Chrome or Helium:
+#    Open chrome://extensions -> Developer mode -> "Load unpacked" -> ~/.t3-relay/extension
 
-- `packages/browser-relay/` — MV3 extension (`background.ts`, `manifest.json`, `options.html`, `options.js`) and smoke test
-- `packages/coding-agent/src/tools/browser/relay/` — WebSocket protocol (`protocol.ts`), server (`server.ts`), daemon/probe (`daemon.ts`), CDP bridge (`bridge.ts`), and kinds (`kind.ts`)
-- `packages/coding-agent/src/cli/browser-relay-cli.ts` — CLI commands (`serve`, `install`)
-- `packages/coding-agent/test/tools/browser-relay-*.test.ts` — reference test suites
+# 3. Start the relay (defaults to 127.0.0.1:9224)
+t3-relay -p 9224
+# Or require a shared secret (mirror the token in the extension's Options page):
+t3-relay -p 9224 --token your-secret-token
+```
 
-Use `reference/omp-browser-relay/` as the behavioral spec and delete it once the Blood implementation and its tests reach parity.
+Once the extension badge turns **`on`**, any CDP client (Puppeteer, Playwright, T3 Code, etc.) can connect to `http://127.0.0.1:9224` (`ws://127.0.0.1:9224/cdp`).
+
+## CLI Usage
+
+```text
+t3-relay [serve] [-p PORT] [--token SECRET] [--no-group] [--group-title TITLE] [--group-color COLOR] [-v|--verbose]
+t3-relay install [--dir PATH]
+t3-relay status [-p PORT] [--json]
+t3-relay tabs [-p PORT] [--json]
+t3-relay stop [-p PORT]
+```
+
+| Command | Description |
+|---|---|
+| `t3-relay` / `t3-relay serve` | Listen on `127.0.0.1:<port>` (default `9224`). Adopts an already-running relay on the same port instead of failing on `EADDRINUSE`. |
+| `t3-relay install [--dir PATH]` | Write the bundled MV3 extension files (`manifest.json`, `background.js`, `options.html`, `options.js`) to `~/.t3-relay/extension` or `PATH`. |
+| `t3-relay status [-p PORT] [--json]` | Probe `/json/version` and `/health` and report connection status, browser version, eligible tab count, and CDP URL. |
+| `t3-relay tabs [-p PORT] [--json]` | List eligible open browser tabs exposed by `/json/list`. |
+| `t3-relay stop [-p PORT]` | Verify the loopback relay is running on `PORT`, signal its recorded PID (`~/.t3-relay/relay-<port>.pid`) with `SIGTERM`, and wait for clean shutdown. |
+
+Environment fallbacks: `T3_RELAY_PORT`, `T3_RELAY_TOKEN` (explicit CLI flags take precedence).
+
+## Architecture
+
+Zero external dependencies — built directly on Blood's standard library (`std.sys.Net`, `std.sys.Poll`, `std.sys.Signals`, `std.sys.Clock`, `std.crypto`, `std.json`, `std.sys.Fs`):
+
+- `src/protocol.blood` — Extension <-> relay and CDP JSON wire codecs with raw JSON passthrough (`std.json.Cursor`) so large screenshots avoid AST allocation.
+- `src/ws.blood` — HTTP/1.1 head parser, percent-decoding query parser, constant-time token verification (`std.crypto.ct_eq`), and RFC 6455 server framing (up to 256 MiB payloads, fragmentation, control frames, strict client masking).
+- `src/bridge.blood` — Pure synchronous multiplexing CDP bridge (`RelayBridge`): emulates the browser target and `Target.*` tab -> page hierarchy, routes OOPIF/worker child sessions verbatim, refuses `Browser.close`, enforces 20s RPC timeouts, and serializes per-window tab grouping (`T3.claimTarget` / `OMP.claimTarget` / `Target.createTarget`).
+- `src/server.blood` — Single-threaded non-blocking `std.sys.Poll` (kqueue/epoll) server, 30s WebSocket keepalive pings, `SIGPIPE` immunity, `SIGINT`/`SIGTERM` teardown, PID file management, and loopback HTTP probe client.
+- `src/assets.blood` — Embedded MV3 extension assets synced from `extension/` via `scripts/sync-assets.py`.
+- `extension/` — Plain-JS MV3 extension for Chrome and Helium with live connection status pill and reconnect control in Options.
+
+## Security Model
+
+- Binds strictly to loopback (`127.0.0.1`).
+- `/cdp` rejects **any** `Origin` header (`403`) so web pages cannot drive the relay.
+- `/ext` rejects non-`chrome-extension://` `Origin` headers (`403`) and verifies `?token=` in constant time (`std.crypto.ct_eq`, `401` on mismatch) when `--token` is configured.
+- Secret tokens are never written to stdout, stderr, or verbose logs.
+- `chrome://`, `devtools://`, `edge://`, `view-source:`, `chrome-extension://`, `chrome-untrusted://`, and `chrome-search:` tabs are never exposed or attached.
+
+## Development & Verification
+
+```sh
+make sync-assets   # Regenerate src/assets.blood after editing extension/
+make check         # blood check
+make lint          # blood lint
+make test          # blood test (28 unit/parity/asset-sync tests)
+make smoke         # Release build + live TCP/HTTP/WS/2MiB screenshot E2E suite
+```

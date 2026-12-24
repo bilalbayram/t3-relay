@@ -1,0 +1,93 @@
+/// Unit tests for CLI parsing and hermetic extension installation.
+namespace t3_relay.cli_tests
+
+test "defaults to serve on 9224 with t3/cyan tab group" {
+    let cmd = t3_relay.parse_args([], .None, .None)?
+    match cmd {
+        .Serve { port, token, group, verbose } => {
+            assert port == 9224
+            assert token.is_none()
+            assert !verbose
+            assert group is .Some(g) && g.title == "t3" && g.color == "cyan"
+        },
+        _ => assert false,
+    }
+}
+
+test "parses classic bare port+token flags without explicit serve subcommand" {
+    let cmd = t3_relay.parse_args(["-p", "9333", "--token", "secret123", "--no-group", "-v"], .None, .None)?
+    match cmd {
+        .Serve { port, token, group, verbose } => {
+            assert port == 9333
+            assert token is .Some(t) && t == "secret123"
+            assert group.is_none()
+            assert verbose
+        },
+        _ => assert false,
+    }
+}
+
+test "env fallbacks work and explicit CLI flags override them" {
+    let cmd = t3_relay.parse_args(["--port=9444"], .Some("9555"), .Some("envtok"))?
+    match cmd {
+        .Serve { port, token, .. } => {
+            assert port == 9444
+            assert token is .Some(t) && t == "envtok"
+        },
+        _ => assert false,
+    }
+}
+
+test "parses install, status, tabs, and stop subcommands" {
+    let inst = t3_relay.parse_args(["install", "--dir", "/tmp/my-ext"], .None, .None)?
+    assert inst is .Install { dir: .Some(d) } && d == "/tmp/my-ext"
+
+    let st = t3_relay.parse_args(["status", "-p", "9229", "--json"], .None, .None)?
+    assert st is .Status { port: 9229, json: true }
+
+    let tb = t3_relay.parse_args(["tabs", "-p", "9229", "--json"], .None, .None)?
+    assert tb is .Tabs { port: 9229, json: true }
+
+    let sp = t3_relay.parse_args(["stop", "-p", "9229"], .None, .None)?
+    assert sp is .Stop { port: 9229 }
+}
+
+test "rejects invalid port and unknown subcommand" {
+    let bad_port: bool = try {
+        let _ = t3_relay.parse_args(["-p", "0"], .None, .None)?
+        false
+    } catch {
+        t3_relay.ArgError { .. } => true,
+    }
+    assert bad_port
+
+    let bad_cmd: bool = try {
+        let _ = t3_relay.parse_args(["bogus"], .None, .None)?
+        false
+    } catch {
+        t3_relay.ArgError { .. } => true,
+    }
+    assert bad_cmd
+}
+
+test "install_extension writes all 4 MV3 extension files into MemFs" {
+    provide { std.sys.MemFs } {
+        t3_relay.assets.install_extension("/ext-out")?
+        assert std.sys.Fs.exists("/ext-out/manifest.json")?
+        assert std.sys.Fs.exists("/ext-out/background.js")?
+        assert std.sys.Fs.exists("/ext-out/options.html")?
+        assert std.sys.Fs.exists("/ext-out/options.js")?
+        let manifest = std.sys.Fs.read_text("/ext-out/manifest.json")?
+        assert manifest.contains("T3 Browser Relay")
+        assert manifest.contains("\"manifest_version\": 3")
+    }
+}
+
+test "embedded assets stay byte-for-byte in sync with extension/ on disk" {
+    provide { std.sys.SystemFs } {
+        assert std.sys.Fs.read_text("extension/manifest.json")? == t3_relay.assets.MANIFEST_JSON
+        assert std.sys.Fs.read_text("extension/background.js")? == t3_relay.assets.BACKGROUND_JS
+        assert std.sys.Fs.read_text("extension/options.html")? == t3_relay.assets.OPTIONS_HTML
+        assert std.sys.Fs.read_text("extension/options.js")? == t3_relay.assets.OPTIONS_JS
+    }
+}

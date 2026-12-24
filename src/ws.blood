@@ -1,0 +1,454 @@
+/// Minimal, zero-dependency HTTP/1.1 + RFC 6455 WebSocket layer over Blood std.
+///
+/// Designed specifically for loopback CDP relay traffic:
+/// - Supports payloads up to 256 MiB (base64 screenshots over CDP).
+/// - Strict RFC 6455 server framing: requires client frames to be masked, handles
+///   fragmented data frames and interleaved control frames (ping, pong, close).
+/// - Constant-time token verification via `std.crypto.ct_eq`.
+namespace t3_relay.ws
+
+/// Maximum WebSocket payload size (256 MiB for base64 screenshots).
+pub const MAX_PAYLOAD_BYTES: u64 = 268_435_456
+/// Maximum HTTP request header size (32 KiB).
+pub const MAX_HTTP_HEADER_BYTES: u64 = 32_768
+/// RFC 6455 §1.3 WebSocket handshake GUID.
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub const OP_CONT: u8 = 0
+pub const OP_TEXT: u8 = 1
+pub const OP_BINARY: u8 = 2
+pub const OP_CLOSE: u8 = 8
+pub const OP_PING: u8 = 9
+pub const OP_PONG: u8 = 10
+
+/// Parsed HTTP/1.1 request head (without body; relay endpoints are GET / WS upgrade).
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Map<str, str>,
+}
+
+/// Outcome of attempting to parse an HTTP/1.1 request head from a receive buffer.
+pub enum HttpParse {
+    Incomplete
+    Complete { req: HttpRequest, consumed: u64 }
+    Malformed
+    TooLarge
+}
+
+/// Outcome of decoding a single RFC 6455 frame from a receive buffer.
+pub enum FrameDecode {
+    Incomplete
+    Frame { fin: bool, opcode: u8, masked: bool, payload: Vec<u8>, consumed: u64 }
+    TooLarge
+    ProtocolError
+}
+
+/// Complete WebSocket event produced by `WsDecoder` (after reassembling fragments).
+pub enum WsEvent {
+    Text { text: str }
+    Ping { payload: Vec<u8> }
+    Pong { payload: Vec<u8> }
+    Close { code: u16 }
+}
+
+/// Stateful per-connection RFC 6455 frame reassembler.
+pub struct WsDecoder {
+    in_fragment: bool,
+    frag_opcode: u8,
+    frag_buf: std.bytes.Bytes,
+}
+
+pub fn WsDecoder.new() -> WsDecoder {
+    WsDecoder { in_fragment: false, frag_opcode: 0, frag_buf: std.bytes.Bytes.new() }
+}
+
+// ---- ASCII & URL helpers ----------------------------------------------------
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Decodes a URL query component (`%XX` and `+` -> space).
+pub fn url_decode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < n {
+            let hi = hex_nibble(raw.byte(i + 1))
+            let lo = hex_nibble(raw.byte(i + 2))
+            if hi is .Some(h) {
+                if lo is .Some(l) {
+                    out.push_byte((h << 4) | l)
+                    continue(i + 3)
+                }
+            }
+        }
+        if b == '+' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.into_str_lossy()
+}
+
+/// Extracts the first query parameter matching `key` from a raw query string (`a=1&token=xyz`).
+pub fn query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let parts = query.split("&")
+    for part in parts {
+        if part.is_empty() { continue }
+        let kv = try {
+            part.split_once("=")?
+        } catch {
+            std.NotFound {} => std.text.Pair { before: part.clone(), after: "" },
+        }
+        if url_decode(kv.before) == key {
+            return .Some(url_decode(kv.after))
+        }
+    }
+    .None
+}
+
+/// Normalizes a request path by stripping trailing slashes while keeping `"/"`.
+pub fn normalize_path(raw: str) -> str {
+    let kept = loop (e: u64 = raw.len()) {
+        if e <= 1 { break e }
+        if raw.byte(e - 1) == '/' {
+            continue(e - 1)
+        }
+        break e
+    }
+    if kept == 0 {
+        "/"
+    } else {
+        raw[0..kept].clone()
+    }
+}
+
+/// Constant-time token verification (`std.crypto.ct_eq`).
+pub fn verify_token(expected: str, presented: Option<str>) -> bool {
+    let .Some(got) = presented else { return false }
+    std.crypto.ct_eq(expected, got)
+}
+
+// ---- HTTP/1.1 parsing & responses -------------------------------------------
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 { return .None }
+    let limit = buf.len - 3
+    for i in 0..limit {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parses an HTTP/1.1 request head from `buf`.
+pub fn parse_http_request(buf: [u8]) -> HttpParse {
+    let end_opt = find_header_end(buf)
+    let .Some(header_end) = end_opt else {
+        if buf.len > MAX_HTTP_HEADER_BYTES { return .TooLarge }
+        return .Incomplete
+    }
+    if header_end > MAX_HTTP_HEADER_BYTES { return .TooLarge }
+    let head = try {
+        std.text.from_utf8_slice(buf[0..header_end])?
+    } catch {
+        std.Malformed { .. } => return .Malformed,
+    }
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .Malformed }
+    let first = lines[0].split(" ")
+    if first.len() < 2 { return .Malformed }
+    let method = first[0].clone()
+    let target = first[1].clone()
+    let pq = try {
+        target.split_once("?")?
+    } catch {
+        std.NotFound {} => std.text.Pair { before: target.clone(), after: "" },
+    }
+    let path = normalize_path(pq.before)
+    let query = pq.after.clone()
+    let headers: Map<str, str> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let kv = try {
+            line.split_once(":")?
+        } catch {
+            std.NotFound {} => return .Malformed,
+        }
+        let name = ascii_lower(kv.before.trim())
+        let value = kv.after.trim()
+        match headers.lookup(name) {
+            .Some(prev) => {
+                let joined = "$prev, $value"
+                headers.insert(name, joined)
+            },
+            .None => headers.insert(name, value),
+        }
+    }
+    .Complete { req: HttpRequest { method, path, query, headers }, consumed: header_end + 4 }
+}
+
+/// Checks whether an HTTP request carries a valid RFC 6455 WebSocket upgrade handshake.
+pub fn ws_upgrade_key(req: HttpRequest) -> Option<str> {
+    if req.method != "GET" { return .None }
+    let .Some(upgrade) = req.headers.get_view("upgrade") else { return .None }
+    if ascii_lower(upgrade) != "websocket" { return .None }
+    let .Some(conn) = req.headers.get_view("connection") else { return .None }
+    if !ascii_lower(conn).contains("upgrade") { return .None }
+    let .Some(version) = req.headers.get_view("sec-websocket-version") else { return .None }
+    if version != "13" { return .None }
+    let .Some(key) = req.headers.get_view("sec-websocket-key") else { return .None }
+    if key.is_empty() { return .None }
+    .Some(key.to_owned())
+}
+
+/// Computes RFC 6455 `Sec-WebSocket-Accept` from the client's `Sec-WebSocket-Key`.
+pub fn accept_key(client_key: str) -> str {
+    let combined = "$client_key$WS_GUID"
+    let digest = std.crypto.sha1(combined)
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// Writes an HTTP/1.1 `101 Switching Protocols` response for WebSocket upgrade.
+pub fn write_ws_upgrade_response(mut out: std.bytes.Bytes, client_key: str) {
+    let accept = accept_key(client_key)
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Accept: ")
+    out.push_str(accept)
+    out.push_str("\r\n\r\n")
+}
+
+/// Writes an HTTP/1.1 response with `Connection: close`.
+pub fn write_http_response(
+    mut out: std.bytes.Bytes,
+    status: u16,
+    reason: str,
+    content_type: str,
+    body: str,
+) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+}
+
+// ---- RFC 6455 framing -------------------------------------------------------
+
+/// Encodes an unmasked server -> client RFC 6455 frame directly onto `out`.
+pub fn encode_server_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    out.push_byte(0x80 | (opcode & 0x0f))
+    let len = payload.len
+    if len < 126 {
+        out.push_byte(len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(len)
+    }
+    if len > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Encodes a server -> client UTF-8 text frame.
+pub fn encode_text_frame(mut out: std.bytes.Bytes, text: str) {
+    encode_server_frame(mut out, OP_TEXT, text)
+}
+
+/// Encodes a server -> client Ping frame.
+pub fn encode_ping_frame(mut out: std.bytes.Bytes, payload: [u8]) {
+    encode_server_frame(mut out, OP_PING, payload)
+}
+
+/// Encodes a server -> client Pong frame.
+pub fn encode_pong_frame(mut out: std.bytes.Bytes, payload: [u8]) {
+    encode_server_frame(mut out, OP_PONG, payload)
+}
+
+/// Encodes a server -> client Close frame with status code.
+pub fn encode_close_frame(mut out: std.bytes.Bytes, code: u16) {
+    let body = std.bytes.Bytes.with_capacity(2)
+    body.push_u16_be(code)
+    encode_server_frame(mut out, OP_CLOSE, body)
+}
+
+/// Decodes one RFC 6455 frame from `rx`.
+pub fn decode_frame(rx: [u8], max_payload: u64) -> FrameDecode {
+    if rx.len < 2 { return .Incomplete }
+    let b0 = rx[0]
+    let b1 = rx[1]
+    // RSV1/2/3 must be zero (no extensions negotiated).
+    if (b0 & 0x70) != 0 { return .ProtocolError }
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0f
+    let masked = (b1 & 0x80) != 0
+    let len7 = (b1 & 0x7f).to_u64()
+    let pos: u64 = 2
+    let payload_len: u64 = if len7 < 126 {
+        len7
+    } else if len7 == 126 {
+        if rx.len < 4 { return .Incomplete }
+        pos = 4
+        (rx[2].to_u64() << 8) | rx[3].to_u64()
+    } else {
+        if rx.len < 10 { return .Incomplete }
+        if (rx[2] & 0x80) != 0 { return .ProtocolError }
+        pos = 10
+        (rx[2].to_u64() << 56)
+            | (rx[3].to_u64() << 48)
+            | (rx[4].to_u64() << 40)
+            | (rx[5].to_u64() << 32)
+            | (rx[6].to_u64() << 24)
+            | (rx[7].to_u64() << 16)
+            | (rx[8].to_u64() << 8)
+            | rx[9].to_u64()
+    }
+    // Control frames (opcode >= 8) MUST NOT be fragmented and MUST have payload <= 125.
+    if opcode >= 8 {
+        if !fin || payload_len > 125 { return .ProtocolError }
+    }
+    if payload_len > max_payload { return .TooLarge }
+    let mask_len: u64 = if masked { 4 } else { 0 }
+    if rx.len < pos + mask_len { return .Incomplete }
+    let total = pos + mask_len + payload_len
+    if rx.len < total { return .Incomplete }
+
+    let payload = Vec.with_capacity<u8>(payload_len)
+    if masked {
+        let m0 = rx[pos]
+        let m1 = rx[pos + 1]
+        let m2 = rx[pos + 2]
+        let m3 = rx[pos + 3]
+        let data_start = pos + 4
+        for i in 0..payload_len {
+            let key = match i & 3 {
+                0 => m0,
+                1 => m1,
+                2 => m2,
+                _ => m3,
+            }
+            payload.push(rx[data_start + i] ^ key)
+        }
+    } else {
+        for i in 0..payload_len {
+            payload.push(rx[pos + i])
+        }
+    }
+    .Frame { fin, opcode, masked, payload, consumed: total }
+}
+
+/// Feeds client bytes into `WsDecoder`, draining all complete frames into `events`.
+/// Enforces RFC 6455 §5.1 (all client -> server frames must be masked).
+/// Returns `(consumed_bytes, protocol_ok)`.
+pub fn WsDecoder.feed(
+    mut dec: WsDecoder,
+    rx: [u8],
+    max_payload: u64,
+    mut events: Vec<WsEvent>,
+) -> (u64, bool) {
+    let total_len = rx.len
+    loop (offset: u64 = 0) {
+        if offset >= total_len { break (offset, true) }
+        match decode_frame(rx[offset..total_len], max_payload) {
+            .Incomplete => break (offset, true),
+            .TooLarge => break (offset, false),
+            .ProtocolError => break (offset, false),
+            .Frame { fin, opcode, masked, payload, consumed } => {
+                // RFC 6455 §5.1: server MUST close upon unmasked client frame.
+                if !masked { break (offset, false) }
+                if opcode == OP_PING {
+                    events.push(.Ping { payload })
+                    continue(offset + consumed)
+                }
+                if opcode == OP_PONG {
+                    events.push(.Pong { payload })
+                    continue(offset + consumed)
+                }
+                if opcode == OP_CLOSE {
+                    let code: u16 = if payload.len() >= 2 {
+                        (payload[0].to_u16() << 8) | payload[1].to_u16()
+                    } else {
+                        1000
+                    }
+                    events.push(.Close { code })
+                    continue(offset + consumed)
+                }
+                if opcode == OP_TEXT || opcode == OP_BINARY {
+                    if dec.in_fragment { break (offset, false) }
+                    if fin {
+                        let text = try {
+                            std.text.from_utf8(payload)?
+                        } catch {
+                            std.Malformed { .. } => break (offset, false),
+                        }
+                        events.push(.Text { text })
+                    } else {
+                        dec.in_fragment = true
+                        dec.frag_opcode = opcode
+                        dec.frag_buf.clear()
+                        dec.frag_buf.push_bytes(payload)
+                    }
+                    continue(offset + consumed)
+                }
+                if opcode == OP_CONT {
+                    if !dec.in_fragment { break (offset, false) }
+                    if dec.frag_buf.len() + payload.len() > max_payload { break (offset, false) }
+                    dec.frag_buf.push_bytes(payload)
+                    if fin {
+                        dec.in_fragment = false
+                        let text = try {
+                            dec.frag_buf.to_str()?
+                        } catch {
+                            std.Malformed { .. } => break (offset, false),
+                        }
+                        dec.frag_buf.clear()
+                        events.push(.Text { text })
+                    }
+                    continue(offset + consumed)
+                }
+                break (offset, false)
+            },
+        }
+    }
+}

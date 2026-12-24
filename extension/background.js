@@ -1,31 +1,34 @@
 /**
- * OMP Browser Relay — MV3 service worker.
+ * T3 Browser Relay — MV3 service worker (Chrome & Helium).
  *
- * Dumb pipe by design: all CDP orchestration lives in the relay server. This
- * worker (1) keeps a websocket to the relay, (2) executes its RPCs against
- * `chrome.debugger`/`chrome.tabs`, and (3) streams tab + debugger events back.
+ * Dumb pipe by design: all CDP orchestration lives in the native `t3-relay`
+ * server. This worker:
+ *   1. Maintains a WebSocket connection to `ws://127.0.0.1:<port>/ext`
+ *      (with optional `?token=` auth).
+ *   2. Executes numbered RPCs against `chrome.debugger` / `chrome.tabs` /
+ *      `chrome.tabGroups`.
+ *   3. Streams tab lifecycle and debugger events back to the relay.
  *
- * Service-worker lifetime: the open websocket plus a periodic ping keeps the
- * worker alive while connected (Chrome 116+); a chrome.alarms tick revives it
- * and re-dials after Chrome reaps it while disconnected.
+ * Service-worker lifetime: the open WebSocket plus a 20s ping keeps the worker
+ * alive while connected (Chromium 116+); a `chrome.alarms` tick revives it and
+ * re-dials after Chromium reaps it while disconnected.
  */
-import type { ExtToRelayMessage, RelayToExtMessage, TabSnapshot } from "../../coding-agent/src/tools/browser/relay/protocol";
 
 const DEFAULT_PORT = 9224;
 const PING_INTERVAL_MS = 20_000;
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 10_000;
+const KEEPALIVE_ALARM = "t3-relay-keepalive";
+const GROUP_TITLE_KEY = "t3GroupTitle";
 
-let ws: WebSocket | null = null;
+let ws = null;
 let reconnectDelay = RECONNECT_MIN_MS;
-let pingTimer: NodeJS.Timeout | null = null;
+let pingTimer = null;
+let reconnectTimer = null;
+let connectionState = "disconnected"; // "disconnected" | "connecting" | "connected"
+let activePort = DEFAULT_PORT;
 
-interface RelaySettings {
-	port: number;
-	token: string;
-}
-
-async function loadSettings(): Promise<RelaySettings> {
+async function loadSettings() {
 	const stored = await chrome.storage.local.get({ port: DEFAULT_PORT, token: "" });
 	const port = Number(stored.port);
 	return {
@@ -34,39 +37,42 @@ async function loadSettings(): Promise<RelaySettings> {
 	};
 }
 
-function snapshot(tab: ChromeTab): TabSnapshot | null {
+function snapshot(tab) {
 	if (tab.id === undefined) return null;
 	return {
 		tabId: tab.id,
 		url: tab.url ?? tab.pendingUrl ?? "",
 		title: tab.title ?? "",
-		active: tab.active,
+		active: Boolean(tab.active),
 		windowId: tab.windowId,
-		pinned: tab.pinned,
-		groupId: tab.groupId,
+		pinned: Boolean(tab.pinned),
+		groupId: typeof tab.groupId === "number" ? tab.groupId : -1,
 	};
 }
 
-/** Title of the omp tab group; mirrored to session storage so a restarted service worker can still dissolve it. */
-let ompGroupTitle: string | null = null;
+/** Title of the active relay tab group; mirrored to session storage for SW restarts. */
+let relayGroupTitle = null;
 
 /**
- * Serialize group mutations. Chrome's query→group→set-title sequence is not
- * atomic: two concurrent runs both miss the not-yet-titled group and mint
- * duplicate "omp" groups in the same window.
+ * Serialize group mutations. Chromium's query -> group -> set-title sequence is
+ * not atomic: overlapping runs both miss the untitled group and mint duplicate
+ * groups in the same window.
  */
-let groupOps: Promise<unknown> = Promise.resolve();
-function enqueueGroupOp<T>(fn: () => Promise<T>): Promise<T> {
+let groupOps = Promise.resolve();
+function enqueueGroupOp(fn) {
 	const result = groupOps.then(fn, fn);
 	groupOps = result.catch(() => {});
 	return result;
 }
 
-/** Move tabs into the per-window omp group, creating or reusing it by title. */
-async function groupTabs(tabIds: number[], title: string, color: string): Promise<{ grouped: Record<string, number> }> {
-	ompGroupTitle = title;
-	void chrome.storage.session.set({ ompGroupTitle: title });
-	const byWindow = new Map<number, number[]>();
+/** Move tabs into the per-window relay group, creating or reusing it by title. */
+async function groupTabs(tabIds, title, color) {
+	if (!chrome.tabGroups || typeof chrome.tabs.group !== "function") {
+		return { grouped: {} };
+	}
+	relayGroupTitle = title;
+	void chrome.storage.session.set({ [GROUP_TITLE_KEY]: title }).catch(() => {});
+	const byWindow = new Map();
 	for (const tabId of tabIds) {
 		try {
 			const tab = await chrome.tabs.get(tabId);
@@ -79,13 +85,13 @@ async function groupTabs(tabIds: number[], title: string, color: string): Promis
 			// Tab already closed.
 		}
 	}
-	const grouped: Record<string, number> = {};
+	const grouped = {};
 	for (const [windowId, ids] of byWindow) {
 		const existing = await chrome.tabGroups.query({ title, windowId });
-		let groupId: number;
+		let groupId;
 		if (existing[0]) {
 			groupId = existing[0].id;
-			// Heal duplicate same-title groups left behind by older races.
+			// Heal duplicate same-title groups left behind by prior races.
 			for (const dupe of existing.slice(1)) {
 				const dupeTabs = await chrome.tabs.query({ groupId: dupe.id });
 				const dupeIds = dupeTabs.map(tab => tab.id).filter(id => id !== undefined);
@@ -101,15 +107,16 @@ async function groupTabs(tabIds: number[], title: string, color: string): Promis
 	return { grouped };
 }
 
-/** Dissolve every omp-titled group (relay disconnected or asked us to release tabs). */
-async function restoreGroups(): Promise<void> {
-	if (!ompGroupTitle) {
-		// Service worker restarted since the last group op; recover the title.
-		const stored = await chrome.storage.session.get({ ompGroupTitle: "" }).catch(() => ({ ompGroupTitle: "" }));
-		ompGroupTitle = typeof stored.ompGroupTitle === "string" && stored.ompGroupTitle ? stored.ompGroupTitle : null;
+/** Dissolve every relay-titled group when the relay disconnects. */
+async function restoreGroups() {
+	if (!chrome.tabGroups || typeof chrome.tabs.ungroup !== "function") return;
+	if (!relayGroupTitle) {
+		const stored = await chrome.storage.session.get({ [GROUP_TITLE_KEY]: "" }).catch(() => ({ [GROUP_TITLE_KEY]: "" }));
+		const raw = stored[GROUP_TITLE_KEY];
+		relayGroupTitle = typeof raw === "string" && raw ? raw : null;
 	}
-	if (!ompGroupTitle) return;
-	const groups = await chrome.tabGroups.query({ title: ompGroupTitle }).catch(() => []);
+	if (!relayGroupTitle) return;
+	const groups = await chrome.tabGroups.query({ title: relayGroupTitle }).catch(() => []);
 	for (const group of groups) {
 		const tabs = await chrome.tabs.query({ groupId: group.id }).catch(() => []);
 		const ids = tabs.map(tab => tab.id).filter(id => id !== undefined);
@@ -117,27 +124,29 @@ async function restoreGroups(): Promise<void> {
 	}
 }
 
-function post(msg: ExtToRelayMessage): void {
-	if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+function post(msg) {
+	if (ws && ws.readyState === WebSocket.OPEN) {
+		ws.send(JSON.stringify(msg));
+	}
 }
 
-async function setBadge(connected: boolean): Promise<void> {
+async function setBadge(connected) {
 	try {
 		await chrome.action.setBadgeText({ text: connected ? "on" : "off" });
 		await chrome.action.setBadgeBackgroundColor({ color: connected ? "#1a7f37" : "#8b8b8b" });
 	} catch {
-		// Badge is cosmetic; never let it break the relay loop.
+		// Badge is cosmetic; never break the relay loop.
 	}
 }
 
-async function buildHello(): Promise<ExtToRelayMessage> {
+async function buildHello() {
 	const [tabs, targets] = await Promise.all([chrome.tabs.query({}), chrome.debugger.getTargets()]);
-	const snapshots: TabSnapshot[] = [];
+	const snapshots = [];
 	for (const tab of tabs) {
 		const snap = snapshot(tab);
 		if (snap) snapshots.push(snap);
 	}
-	const attachedTabIds: number[] = [];
+	const attachedTabIds = [];
 	for (const target of targets) {
 		if (target.attached && target.tabId !== undefined) attachedTabIds.push(target.tabId);
 	}
@@ -145,13 +154,13 @@ async function buildHello(): Promise<ExtToRelayMessage> {
 	return {
 		t: "hello",
 		userAgent: navigator.userAgent,
-		browserVersion: versionMatch?.[0] ?? "Chrome/unknown",
+		browserVersion: versionMatch ? versionMatch[0] : "Chrome/unknown",
 		tabs: snapshots,
 		attachedTabIds,
 	};
 }
 
-async function runRpc(msg: Extract<RelayToExtMessage, { t: "rpc" }>): Promise<unknown> {
+async function runRpc(msg) {
 	switch (msg.op) {
 		case "attach":
 			await chrome.debugger.attach({ tabId: msg.tabId }, "1.3");
@@ -183,51 +192,73 @@ async function runRpc(msg: Extract<RelayToExtMessage, { t: "rpc" }>): Promise<un
 		case "group":
 			return await enqueueGroupOp(() => groupTabs(msg.tabIds, msg.title, msg.color));
 		case "ungroup":
-			await enqueueGroupOp(() => chrome.tabs.ungroup(msg.tabIds).catch(() => {}));
+			if (typeof chrome.tabs.ungroup === "function") {
+				await enqueueGroupOp(() => chrome.tabs.ungroup(msg.tabIds).catch(() => {}));
+			}
 			return {};
+		default:
+			throw new Error(`unknown rpc op: ${String(msg.op)}`);
 	}
 }
 
-function handleRelayMessage(raw: string): void {
-	let msg: RelayToExtMessage;
+function handleRelayMessage(raw) {
+	let msg;
 	try {
-		msg = JSON.parse(raw) as RelayToExtMessage;
+		msg = JSON.parse(raw);
 	} catch {
 		return;
 	}
-	if (msg.t === "pong") return;
+	if (!msg || msg.t === "pong") return;
+	if (msg.t !== "rpc") return;
 	void runRpc(msg)
-		.then(result => post({ t: "rpcResult", id: msg.id, ok: true, result }))
-		.catch((err: unknown) => {
-			post({ t: "rpcResult", id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+		.then(result => post({ t: "rpcResult", id: msg.id, ok: true, result: result ?? {} }))
+		.catch(err => {
+			post({
+				t: "rpcResult",
+				id: msg.id,
+				ok: false,
+				error: err instanceof Error ? err.message : String(err),
+			});
 		});
 }
 
-function scheduleReconnect(): void {
+function scheduleReconnect() {
+	if (reconnectTimer !== null) clearTimeout(reconnectTimer);
 	const delay = reconnectDelay;
 	reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
-	setTimeout(() => void connect(), delay);
+	reconnectTimer = setTimeout(() => {
+		reconnectTimer = null;
+		void connect();
+	}, delay);
 }
 
-async function connect(): Promise<void> {
+async function connect() {
 	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
 	const settings = await loadSettings();
-	const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
+	activePort = settings.port;
+	connectionState = "connecting";
+	const tokenQuery = settings.token ? `?token=${encodeURIComponent(settings.token)}` : "";
+	const url = `ws://127.0.0.1:${settings.port}/ext${tokenQuery}`;
 	const socket = new WebSocket(url);
 	ws = socket;
+
 	socket.onopen = () => {
+		connectionState = "connected";
 		reconnectDelay = RECONNECT_MIN_MS;
 		void setBadge(true);
 		void buildHello().then(hello => post(hello));
-		clearInterval(pingTimer ?? undefined);
+		if (pingTimer !== null) clearInterval(pingTimer);
 		pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
 	};
+
 	socket.onmessage = event => {
 		if (typeof event.data === "string") handleRelayMessage(event.data);
 	};
+
 	socket.onclose = () => {
 		if (ws !== socket) return;
 		ws = null;
+		connectionState = "disconnected";
 		if (pingTimer !== null) {
 			clearInterval(pingTimer);
 			pingTimer = null;
@@ -236,6 +267,7 @@ async function connect(): Promise<void> {
 		void restoreGroups();
 		scheduleReconnect();
 	};
+
 	socket.onerror = () => {
 		socket.close();
 	};
@@ -267,18 +299,36 @@ chrome.tabs.onRemoved.addListener(tabId => {
 	post({ t: "tabRemoved", tabId });
 });
 
-// ---- lifecycle ----------------------------------------------------------------
+// ---- options page bridge -----------------------------------------------------
 
-chrome.alarms.create("omp-relay-keepalive", { periodInMinutes: 0.5 });
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+	if (!msg || typeof msg !== "object") return false;
+	if (msg.type === "getStatus") {
+		sendResponse({ state: connectionState, port: activePort });
+		return false;
+	}
+	if (msg.type === "reconnect") {
+		reconnectDelay = RECONNECT_MIN_MS;
+		if (ws) ws.close();
+		else void connect();
+		sendResponse({ ok: true });
+		return false;
+	}
+	return false;
+});
+
+// ---- lifecycle ---------------------------------------------------------------
+
+chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(alarm => {
-	if (alarm.name === "omp-relay-keepalive") void connect();
+	if (alarm.name === KEEPALIVE_ALARM) void connect();
 });
 
 chrome.storage.onChanged.addListener((_changes, areaName) => {
 	if (areaName !== "local") return;
-	// Settings changed: drop the current connection and re-dial with new ones.
-	ws?.close();
-	void connect();
+	reconnectDelay = RECONNECT_MIN_MS;
+	if (ws) ws.close();
+	else void connect();
 });
 
 chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());
