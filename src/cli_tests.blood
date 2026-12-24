@@ -4,11 +4,11 @@ namespace t3_relay.cli_tests
 test "defaults to serve on 9224 with t3/cyan tab group" {
     let cmd = t3_relay.parse_args([], .None, .None)?
     match cmd {
-        .Serve { port, token, group, verbose } => {
-            assert port == 9224
-            assert token.is_none()
-            assert !verbose
-            assert group is .Some(g) && g.title == "t3" && g.color == "cyan"
+        .Serve { cfg } => {
+            assert cfg.port == 9224
+            assert cfg.token.is_none()
+            assert !cfg.verbose
+            assert cfg.group is .Some(g) && g.title == "t3" && g.color == "cyan"
         },
         _ => assert false,
     }
@@ -17,39 +17,55 @@ test "defaults to serve on 9224 with t3/cyan tab group" {
 test "parses classic bare port+token flags without explicit serve subcommand" {
     let cmd = t3_relay.parse_args(["-p", "9333", "--token", "secret123", "--no-group", "-v"], .None, .None)?
     match cmd {
-        .Serve { port, token, group, verbose } => {
-            assert port == 9333
-            assert token is .Some(t) && t == "secret123"
-            assert group.is_none()
-            assert verbose
+        .Serve { cfg } => {
+            assert cfg.port == 9333
+            assert cfg.token is .Some(t) && t == "secret123"
+            assert cfg.group.is_none()
+            assert cfg.verbose
         },
         _ => assert false,
     }
 }
 
-test "env fallbacks work and explicit CLI flags override them" {
-    let cmd = t3_relay.parse_args(["--port=9444"], .Some("9555"), .Some("envtok"))?
-    match cmd {
-        .Serve { port, token, .. } => {
-            assert port == 9444
-            assert token is .Some(t) && t == "envtok"
-        },
-        _ => assert false,
+test "precedence: CLI > env > saved config > defaults" {
+    let saved = t3_relay.daemon.SavedConfig {
+        port: .Some(9666),
+        token: .Some("savedtok"),
+        group_enabled: .Some(false),
     }
+    let from_saved = t3_relay.parse_args(["mcp"], .None, .None, saved)?
+    assert from_saved is .Mcp { cfg, auto_start: true }
+        && cfg.port == 9666
+        && (cfg.token is .Some(t) && t == "savedtok")
+        && cfg.group.is_none()
+
+    let from_cli = t3_relay.parse_args(["--port=9444"], .Some("9555"), .Some("envtok"), saved)?
+    assert from_cli is .Serve { cfg }
+        && cfg.port == 9444
+        && (cfg.token is .Some(t) && t == "envtok")
 }
 
-test "parses start, service, install, status, tabs, and stop subcommands" {
+test "parses start, ensure, config, service, install, status, tabs, and stop subcommands" {
     let st_cmd = t3_relay.parse_args(["start", "-p", "9228", "--token", "tok", "--no-group"], .None, .None)?
-    assert st_cmd is .Start { port: 9228, token: .Some(t), group: .None, .. } && t == "tok"
+    assert st_cmd is .Start { cfg } && cfg.port == 9228 && (cfg.token is .Some(t) && t == "tok") && cfg.group.is_none()
+
+    let ens = t3_relay.parse_args(["ensure", "-p", "9228", "--wait", "2500"], .None, .None)?
+    assert ens is .Ensure { cfg, wait_ms: 2500 } && cfg.port == 9228
+
+    let cset = t3_relay.parse_args(["config", "set", "-p", "9229", "--token", "abc"], .None, .None)?
+    assert cset is .Config { action: .Set, cfg } && cfg.port == 9229 && (cfg.token is .Some(t) && t == "abc")
+
+    let cshow = t3_relay.parse_args(["config"], .None, .None)?
+    assert cshow is .Config { action: .Show, .. }
 
     let svc = t3_relay.parse_args(["service", "install", "-p", "9228"], .None, .None)?
-    assert svc is .Service { action: .Install, port: 9228, .. }
+    assert svc is .Service { action: .Install, cfg } && cfg.port == 9228
 
     let svc_u = t3_relay.parse_args(["service", "uninstall"], .None, .None)?
-    assert svc_u is .Service { action: .Uninstall, port: 9224, .. }
+    assert svc_u is .Service { action: .Uninstall, cfg } && cfg.port == 9224
 
     let svc_s = t3_relay.parse_args(["service", "status", "-p", "9228"], .None, .None)?
-    assert svc_s is .Service { action: .Status, port: 9228, .. }
+    assert svc_s is .Service { action: .Status, cfg } && cfg.port == 9228
 
     let inst = t3_relay.parse_args(["install", "--dir", "/tmp/my-ext"], .None, .None)?
     assert inst is .Install { dir: .Some(d) } && d == "/tmp/my-ext"
@@ -57,8 +73,8 @@ test "parses start, service, install, status, tabs, and stop subcommands" {
     let st = t3_relay.parse_args(["status", "-p", "9229", "--json"], .None, .None)?
     assert st is .Status { port: 9229, json: true }
 
-    let tb = t3_relay.parse_args(["tabs", "-p", "9229", "--json"], .None, .None)?
-    assert tb is .Tabs { port: 9229, json: true }
+    let tb = t3_relay.parse_args(["tabs", "-p", "9229", "--json", "--no-auto-start"], .None, .None)?
+    assert tb is .Tabs { cfg, json: true, auto_start: false } && cfg.port == 9229
 
     let sp = t3_relay.parse_args(["stop", "-p", "9229"], .None, .None)?
     assert sp is .Stop { port: 9229 }
@@ -66,7 +82,7 @@ test "parses start, service, install, status, tabs, and stop subcommands" {
 
 test "parses native browser and mcp subcommands" {
     let op = t3_relay.parse_args(["open", "https://example.com", "--json"], .None, .None)?
-    assert op is .Open { url, json: true, .. } && url == "https://example.com"
+    assert op is .Open { url, json: true, auto_start: true, .. } && url == "https://example.com"
 
     let ev = t3_relay.parse_args(["eval", "active", "document.title", "--await"], .None, .None)?
     assert ev is .Eval { target, expression, await_promise: true, .. }
@@ -92,7 +108,7 @@ test "parses native browser and mcp subcommands" {
         && text == "blood"
 
     let mc = t3_relay.parse_args(["mcp", "-p", "9225"], .None, .None)?
-    assert mc is .Mcp { port: 9225 }
+    assert mc is .Mcp { cfg, auto_start: true } && cfg.port == 9225
 }
 
 test "rejects invalid port and unknown subcommand" {

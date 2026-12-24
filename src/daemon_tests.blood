@@ -118,3 +118,20 @@ test "render_launchd_plist places token only in EnvironmentVariables and XML-esc
     assert plist.contains("<key>StandardOutPath</key>\n  <string>/Users/O&apos;Brien &amp; Co/.t3-relay/relay-9333.log</string>")
     assert plist.contains("<key>StandardErrorPath</key>\n  <string>/Users/O&apos;Brien &amp; Co/.t3-relay/relay-9333.log</string>")
 }
+
+test "SavedConfig JSON round-trip preserves port, token, and group settings" {
+    let cfg = t3_relay.daemon.SavedConfig {
+        port: .Some(9333),
+        token: .Some("tok-123"),
+        group_enabled: .Some(false),
+        group_title: .Some("dev"),
+        group_color: .Some("blue"),
+    }
+    let encoded = t3_relay.daemon.encode_config_json(cfg)
+    let parsed = t3_relay.daemon.parse_config_json(encoded)
+    assert parsed.port is .Some(p) && p == 9333
+    assert parsed.token is .Some(t) && t == "tok-123"
+    assert parsed.group_enabled is .Some(g) && !g
+    assert parsed.group_title is .Some(gt) && gt == "dev"
+    assert parsed.group_color is .Some(gc) && gc == "blue"
+}

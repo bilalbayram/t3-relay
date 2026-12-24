@@ -482,3 +482,172 @@ pub fn service_status(port: u16) -> ServiceStatus needs {
     }
     .Installed { plist_path, loaded, relay_running, relay_ready }
 }
+
+// ---- Saved user config (`~/.t3-relay/config.json`) --------------------------
+
+/// Persisted default settings read automatically by agents & CLI invocations.
+pub struct SavedConfig {
+    pub port: Option<u16> = .None,
+    pub token: Option<str> = .None,
+    pub group_enabled: Option<bool> = .None,
+    pub group_title: Option<str> = .None,
+    pub group_color: Option<str> = .None,
+}
+
+/// Path to the user config file (`~/.t3-relay/config.json`).
+pub fn config_file_path() -> str needs { std.sys.Env } {
+    std.path.join(t3_relay.server.state_dir(), "config.json")
+}
+
+/// Encodes `SavedConfig` as JSON.
+pub fn encode_config_json(cfg: SavedConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte('{')
+    let comma = false
+    if cfg.port is .Some(p) {
+        out.push_str(r#""port":"#)
+        out.push_u64(p.to_u64())
+        comma = true
+    }
+    if cfg.token is .Some(tok) {
+        if comma { out.push_byte(',') }
+        out.push_str(r#""token":"#)
+        std.json.push_str(mut out, tok)
+        comma = true
+    }
+    if cfg.group_enabled is .Some(ge) {
+        if comma { out.push_byte(',') }
+        out.push_str(r#""group":"#)
+        out.push_str(if ge { "true" } else { "false" })
+        comma = true
+    }
+    if cfg.group_title is .Some(gt) {
+        if comma { out.push_byte(',') }
+        out.push_str(r#""groupTitle":"#)
+        std.json.push_str(mut out, gt)
+        comma = true
+    }
+    if cfg.group_color is .Some(gc) {
+        if comma { out.push_byte(',') }
+        out.push_str(r#""groupColor":"#)
+        std.json.push_str(mut out, gc)
+    }
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+/// Parses `SavedConfig` from JSON; returns empty defaults on invalid input.
+pub fn parse_config_json(raw: str) -> SavedConfig {
+    let root = std.json.Cursor.new(raw)
+    try {
+        let port: Option<u16> = match root.opt_u64("port")? {
+            .Some(n) if n > 0 && n <= 65535 => .Some(n.to_u16()),
+            _ => .None,
+        }
+        let token: Option<str> = match root.opt_str("token")? {
+            .Some(t) if !t.is_empty() => .Some(t),
+            _ => .None,
+        }
+        let group_enabled = root.opt_bool("group")?
+        let group_title: Option<str> = match root.opt_str("groupTitle")? {
+            .Some(s) if !s.is_empty() => .Some(s),
+            _ => .None,
+        }
+        let group_color: Option<str> = match root.opt_str("groupColor")? {
+            .Some(s) if !s.is_empty() => .Some(s),
+            _ => .None,
+        }
+        SavedConfig { port, token, group_enabled, group_title, group_color }
+    } catch {
+        std.json.Bad { .. } => SavedConfig {},
+    }
+}
+
+/// Loads `~/.t3-relay/config.json` if present, otherwise returns empty defaults.
+pub fn load_config() -> SavedConfig needs { std.sys.Env, std.sys.Fs } {
+    let path = config_file_path()
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return SavedConfig {},
+        std.Malformed { .. } => return SavedConfig {},
+    }
+    parse_config_json(raw)
+}
+
+/// Writes `~/.t3-relay/config.json` with `0600` permissions.
+pub fn save_config(cfg: SavedConfig) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { ServiceError } {
+    let dir = t3_relay.server.state_dir()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        err => fail ServiceError { message: "failed to create state dir $dir: ${err.kind}" },
+    }
+    let path = config_file_path()
+    let body = encode_config_json(cfg)
+    try {
+        std.sys.write_text(path, body)?
+    } catch {
+        err => fail ServiceError { message: "failed to write $path: ${err.kind}" },
+    }
+    let chmod_args: Vec<str> = []
+    chmod_args.push("600")
+    chmod_args.push(path.clone())
+    let chmod_out = run_cmd("/bin/chmod", move chmod_args)?
+    if !exit_ok(chmod_out.status) {
+        fail ServiceError { message: format_exit_error("/bin/chmod 600", chmod_out) }
+    }
+    path
+}
+
+// ---- Auto-ensure (agent-driven zero-manual-terminal startup) ----------------
+
+/// Outcome of `ensure_relay`.
+pub enum EnsureResult {
+    Ready { started: bool }
+    WaitingForExtension { started: bool }
+    PortInUse
+    Failed { message: str }
+}
+
+/// Ensures a `t3-relay` daemon is running on `cfg.port`, starting it detached if
+/// unreachable, and optionally waits up to `wait_ext_ms` for the browser extension
+/// to complete its handshake (`200` on `/json/version`).
+pub fn ensure_relay(
+    cfg: StartConfig,
+    wait_ext_ms: u64,
+) -> EnsureResult needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let started = match t3_relay.server.probe_relay(cfg.port) {
+        .Ready { .. } => return .Ready { started: false },
+        .WaitingForExtension => false,
+        .NotRelay { .. } => return .PortInUse,
+        .Unreachable => match start_daemon(cfg) {
+            .Started { .. } => true,
+            .AlreadyRunning => false,
+            .PortInUse => return .PortInUse,
+            .Failed { message } => return .Failed { message },
+        },
+    }
+    if wait_ext_ms == 0 {
+        return match t3_relay.server.probe_relay(cfg.port) {
+            .Ready { .. } => .Ready { started },
+            _ => .WaitingForExtension { started },
+        }
+    }
+    let deadline = now_ms() + wait_ext_ms
+    loop {
+        match t3_relay.server.probe_relay(cfg.port) {
+            .Ready { .. } => return .Ready { started },
+            _ => (),
+        }
+        if now_ms() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    .WaitingForExtension { started }
+}

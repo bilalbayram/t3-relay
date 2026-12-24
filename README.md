@@ -13,12 +13,15 @@ make install
 # 2. Load the extension in Chrome or Helium:
 #    Open chrome://extensions -> Developer mode -> "Load unpacked" -> ~/.t3-relay/extension
 
-# 3. Start the relay in the background (or run `t3-relay -p 9224` in the foreground):
-t3-relay start -p 9224
-# Or require a shared secret (mirror the token in the extension's Options page):
-t3-relay start -p 9224 --token your-secret-token
+# 3. Optional: save default port/token once (`~/.t3-relay/config.json`, chmod 600)
+#    so agents auto-start t3-relay with your settings automatically:
+t3-relay config set -p 9224 --token your-secret-token
 
-# 4. Optional (macOS): keep t3-relay running automatically on login via launchd
+# 4. Agents using `t3-relay mcp` or any CLI command (`t3-relay tabs`, `eval`, `screenshot`, ...)
+#    will automatically start the background daemon if it isn't running yet!
+#    Or start/manage it explicitly:
+t3-relay ensure
+#    Optional (macOS): keep t3-relay running automatically on login via launchd
 t3-relay service install -p 9224 --token your-secret-token
 ```
 
@@ -31,9 +34,11 @@ Once the extension badge turns **`on`**, any CDP client (`ws://127.0.0.1:9224/cd
 ```text
 t3-relay [serve] [-p PORT] [--token SECRET] [--no-group] [--group-title TITLE] [--group-color COLOR] [-v|--verbose]
 t3-relay start [-p PORT] [--token SECRET] [--no-group] [-v|--verbose]
+t3-relay ensure [-p PORT] [--token SECRET] [--wait MS]
 t3-relay stop [-p PORT]
 t3-relay status [-p PORT] [--json]
 t3-relay tabs [-p PORT] [--json]
+t3-relay config <show|set> [-p PORT] [--token SECRET] [--no-group]
 t3-relay install [--dir PATH]
 t3-relay service <install|uninstall|status> [-p PORT] [--token SECRET] [--no-group]
 ```

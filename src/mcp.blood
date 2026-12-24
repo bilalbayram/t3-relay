@@ -88,10 +88,42 @@ priv fn arg_opt_bool(args_raw: Option<str>, key: str) -> Option<bool> {
 }
 
 priv fn call_tool(
-    port: u16,
+    cfg: t3_relay.daemon.StartConfig,
+    auto_start: bool,
     name: str,
     args_raw: Option<str>,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let port = cfg.port
+    if auto_start {
+        // Lazily ensure the background relay daemon is running before any tool call.
+        // Wait up to 4s for the browser extension to connect if we just spawned it.
+        let wait_ms: u64 = if name == "relay_status" { 0 } else { 4_000 }
+        match t3_relay.daemon.ensure_relay(cfg, wait_ms) {
+            .Ready { .. } => (),
+            .WaitingForExtension { .. } => {
+                if name != "relay_status" {
+                    return tool_text_result(
+                        "t3-relay is running on 127.0.0.1:$port, but the T3 Browser Relay extension is not connected yet. Open Chrome/Helium and ensure the extension badge shows 'on'.",
+                        true,
+                    )
+                }
+            },
+            .PortInUse => {
+                return tool_text_result("Port $port is already in use by another process (not t3-relay)", true)
+            },
+            .Failed { message } => {
+                return tool_text_result("Failed to auto-start t3-relay: $message", true)
+            },
+        }
+    }
     if name == "relay_status" {
         return match t3_relay.server.probe_relay(port) {
             .Ready { body } => {
@@ -266,9 +298,18 @@ priv fn call_tool(
 /// Processes a single JSON-RPC 2.0 request or notification line.
 /// Returns `.None` for notifications (no response should be written).
 pub fn handle_message(
-    port: u16,
+    cfg: t3_relay.daemon.StartConfig,
+    auto_start: bool,
     raw_line: str,
-) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+) -> Option<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} {
     let trimmed = raw_line.trim()
     if trimmed.is_empty() { return .None }
     let root = std.json.Cursor.new(trimmed)
@@ -329,14 +370,18 @@ pub fn handle_message(
         } catch {
             std.json.Bad { .. } => return .Some(jsonrpc_error(id_raw, ERR_INVALID_PARAMS, "Invalid tool arguments")),
         }
-        let result = call_tool(port, tool_name, args_raw)
+        let result = call_tool(cfg, auto_start, tool_name, args_raw)
         return .Some(jsonrpc_ok(id_raw, result))
     }
     .Some(jsonrpc_error(id_raw, ERR_METHOD_NOT_FOUND, "Method not found: $method"))
 }
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
-pub fn serve_stdio(port: u16) -> u8 needs {
+/// When `auto_start` is true, immediately kicks off the background `t3-relay`
+/// daemon on startup (non-blocking for extension connect) so agents never need
+/// to launch `t3-relay` manually in a terminal.
+pub fn serve_stdio(cfg: t3_relay.daemon.StartConfig, auto_start: bool) -> u8 needs {
+    std.sys.Env,
     std.sys.Stdio,
     std.sys.Process,
     std.sys.Net,
@@ -346,6 +391,9 @@ pub fn serve_stdio(port: u16) -> u8 needs {
     std.sys.Fs,
 } {
     std.sys.Process.ignore_sigpipe()
+    if auto_start {
+        let _ = t3_relay.daemon.ensure_relay(cfg, 0)
+    }
     let buf = std.bytes.Bytes.with_capacity(8192)
     loop {
         let n: u64 = try {
@@ -359,7 +407,7 @@ pub fn serve_stdio(port: u16) -> u8 needs {
             if nl == total { break at }
             let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
             let line = std.text.from_utf8_slice(buf.view_span(span)) ?? ""
-            if handle_message(port, line) is .Some(reply) {
+            if handle_message(cfg, auto_start, line) is .Some(reply) {
                 let wrote = try {
                     std.sys.Stdio.write_out_or_broken_pipe("$reply\n")?
                 } catch {
@@ -373,7 +421,7 @@ pub fn serve_stdio(port: u16) -> u8 needs {
         if n == 0 {
             if !buf.is_empty() {
                 let tail = buf.to_str() ?? ""
-                if handle_message(port, tail) is .Some(reply) {
+                if handle_message(cfg, auto_start, tail) is .Some(reply) {
                     let _ = std.sys.Stdio.write_out_or_broken_pipe("$reply\n") ?? false
                 }
             }

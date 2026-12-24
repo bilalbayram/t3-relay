@@ -354,12 +354,31 @@ try {
 	assert(!fs.existsSync(pidFile), "PID file should be removed on clean stop");
 	console.log("  [ok] graceful stop + PID cleanup");
 
-	// 14. Secret hygiene check (log file + CLI stdout must NEVER contain the token)
+	// 14. Cold auto-start via `config set` + zero-flag `t3-relay mcp` (agent never runs serve/start!)
+	const cfgOut = execFileSync(BIN, ["config", "set", "-p", String(PORT), "--token", TOKEN], { env, encoding: "utf8" });
+	assert(cfgOut.includes("Saved defaults") && !cfgOut.includes(TOKEN), "config set must save without printing token");
+	const coldMcpInput =
+		JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) +
+		"\n" +
+		JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "relay_status", arguments: {} } }) +
+		"\n";
+	const coldMcpOut = await runBin(["mcp"], { input: coldMcpInput });
+	startedDaemon = true;
+	const coldLines = coldMcpOut.trim().split("\n").map(l => JSON.parse(l));
+	const coldStatus = JSON.parse(coldLines[1].result.content[0].text);
+	assert(coldStatus.running === true && coldStatus.port === PORT, `expected cold MCP to auto-start relay on ${PORT}, got: ${JSON.stringify(coldStatus)}`);
+	// Verify token from config.json is actively enforced on the auto-started daemon!
+	assert((await httpGet(PORT, "/ext?token=wrong", wsHeaders)).status === 401, "auto-started daemon must enforce saved config.json token");
+	execFileSync(BIN, ["stop"], { env, encoding: "utf8" });
+	startedDaemon = false;
+	console.log("  [ok] cold agent auto-start via config.json + zero-flag `t3-relay mcp`");
+
+	// 15. Secret hygiene check (log file + CLI stdout must NEVER contain the token)
 	const logText = fs.readFileSync(logFile, "utf8");
 	assert(!logText.includes(TOKEN) && !startOut.includes(TOKEN), "SECRET TOKEN LEAKED IN LOGS OR OUTPUT!");
 	console.log("  [ok] zero secret leakage");
 
-	console.log("\nALL 14 E2E SMOKE CHECKS PASSED!");
+	console.log("\nALL 15 E2E SMOKE CHECKS PASSED!");
 } finally {
 	if (startedDaemon) {
 		try {

@@ -1,9 +1,18 @@
 /// Unit tests for the native stdio MCP server JSON-RPC 2.0 handling.
 namespace t3_relay.mcp_tests
 
+fn test_cfg() -> t3_relay.daemon.StartConfig {
+    t3_relay.daemon.StartConfig {
+        port: 9224,
+        token: .None,
+        group: .None,
+        verbose: false,
+    }
+}
+
 test "initialize returns MCP protocolVersion, tools capability, and t3-relay serverInfo" {
     provide { std.sys.Host } {
-        let reply = t3_relay.mcp.handle_message(9224, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        let reply = t3_relay.mcp.handle_message(test_cfg(), false, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
         assert reply.is_some()
         if reply is .Some(body) {
             assert body.contains("\"id\":1")
@@ -16,17 +25,17 @@ test "initialize returns MCP protocolVersion, tools capability, and t3-relay ser
 
 test "notifications return None and ping returns empty object" {
     provide { std.sys.Host } {
-        let notif = t3_relay.mcp.handle_message(9224, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        let notif = t3_relay.mcp.handle_message(test_cfg(), false, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         assert notif.is_none()
 
-        let pong = t3_relay.mcp.handle_message(9224, r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#)
+        let pong = t3_relay.mcp.handle_message(test_cfg(), false, r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#)
         assert pong is .Some(body) && body.contains("\"id\":\"p1\"") && body.contains("\"result\":{}")
     }
 }
 
 test "tools/list advertises all 11 browser tools as valid JSON" {
     provide { std.sys.Host } {
-        let reply = t3_relay.mcp.handle_message(9224, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        let reply = t3_relay.mcp.handle_message(test_cfg(), false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let .Some(body) = reply else { assert false; return }
         let root = std.json.Cursor.new(body)
         let tools = root.field("result")?.field("tools")?
@@ -51,13 +60,13 @@ test "tools/list advertises all 11 browser tools as valid JSON" {
 
 test "malformed JSON, unknown method, and unknown tool return clean JSON-RPC/MCP errors" {
     provide { std.sys.Host } {
-        let bad = t3_relay.mcp.handle_message(9224, "{not json")
+        let bad = t3_relay.mcp.handle_message(test_cfg(), false, "{not json")
         assert bad is .Some(b) && b.contains("-32700")
 
-        let unk_method = t3_relay.mcp.handle_message(9224, r#"{"jsonrpc":"2.0","id":3,"method":"nope/method"}"#)
+        let unk_method = t3_relay.mcp.handle_message(test_cfg(), false, r#"{"jsonrpc":"2.0","id":3,"method":"nope/method"}"#)
         assert unk_method is .Some(u) && u.contains("-32601")
 
-        let unk_tool = t3_relay.mcp.handle_message(9224, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"does_not_exist","arguments":{}}}"#)
+        let unk_tool = t3_relay.mcp.handle_message(test_cfg(), false, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"does_not_exist","arguments":{}}}"#)
         assert unk_tool is .Some(t) && t.contains("\"isError\":true") && t.contains("Unknown tool")
     }
 }
