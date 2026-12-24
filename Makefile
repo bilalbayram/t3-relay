@@ -27,8 +27,9 @@ smoke: build
 
 install-bin: build
 	mkdir -p $(INSTALL_DIR)
-	cp $(BIN) $(INSTALL_DIR)/t3-relay
-	chmod +x $(INSTALL_DIR)/t3-relay
+	cp $(BIN) $(INSTALL_DIR)/.t3-relay.tmp
+	chmod 755 $(INSTALL_DIR)/.t3-relay.tmp
+	mv -f $(INSTALL_DIR)/.t3-relay.tmp $(INSTALL_DIR)/t3-relay
 
 install-ext: install-bin
 	$(INSTALL_DIR)/t3-relay install

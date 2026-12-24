@@ -69,7 +69,46 @@ function snapshot(tab) {
 		windowId: tab.windowId,
 		pinned: Boolean(tab.pinned),
 		groupId: typeof tab.groupId === "number" ? tab.groupId : -1,
+		discarded: Boolean(tab.discarded),
 	};
+}
+
+/**
+ * Wake a single explicitly-targeted discarded tab by reloading it and waiting
+ * for Chromium to assign a renderer process (`tab.discarded === false`).
+ * Never called during passive discovery or bulk auto-attach.
+ */
+async function wakeTabIfDiscarded(tabId, timeoutMs = 10_000) {
+	const tab = await chrome.tabs.get(tabId);
+	if (!tab.discarded) return;
+	await new Promise((resolve, reject) => {
+		let settled = false;
+		const finish = err => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			chrome.tabs.onUpdated.removeListener(onUpdated);
+			chrome.tabs.onRemoved.removeListener(onRemoved);
+			if (err) reject(err);
+			else resolve();
+		};
+		const onUpdated = (updatedId, changeInfo, updatedTab) => {
+			if (updatedId !== tabId) return;
+			if (
+				!updatedTab.discarded &&
+				(changeInfo.discarded === false || updatedTab.status === "loading" || updatedTab.status === "complete")
+			) {
+				finish();
+			}
+		};
+		const onRemoved = removedId => {
+			if (removedId === tabId) finish(new Error(`tab ${tabId} closed while waking`));
+		};
+		const timer = setTimeout(() => finish(new Error(`timed out waking discarded tab ${tabId}`)), timeoutMs);
+		chrome.tabs.onUpdated.addListener(onUpdated);
+		chrome.tabs.onRemoved.addListener(onRemoved);
+		chrome.tabs.reload(tabId).catch(finish);
+	});
 }
 
 /** Title of the active relay tab group; mirrored to session storage for SW restarts. */
@@ -184,9 +223,17 @@ async function buildHello() {
 
 async function runRpc(msg) {
 	switch (msg.op) {
-		case "attach":
+		case "attach": {
+			const tab = await chrome.tabs.get(msg.tabId);
+			if (tab.discarded) {
+				if (!msg.wake) {
+					throw new Error("tab is discarded");
+				}
+				await wakeTabIfDiscarded(msg.tabId);
+			}
 			await chrome.debugger.attach({ tabId: msg.tabId }, "1.3");
 			return {};
+		}
 		case "detach":
 			await chrome.debugger.detach({ tabId: msg.tabId });
 			return {};

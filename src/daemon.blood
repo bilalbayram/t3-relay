@@ -1,0 +1,484 @@
+/// Background daemon launcher and macOS `launchd` user agent management for `t3-relay`.
+///
+/// Security invariants:
+/// - Shared secrets (`--token`) are NEVER passed on a child command line or
+///   interpolated into a shell command; they flow strictly via child process
+///   environment (`T3_RELAY_TOKEN`) or a `0600`-permissioned user LaunchAgent plist.
+/// - Log paths are passed via `T3_RELAY_LOG_FILE` so spaces and shell metacharacters
+///   are never interpreted by `/bin/sh`.
+namespace t3_relay.daemon
+
+/// Configuration for launching a background relay or installing a `launchd` agent.
+pub struct StartConfig {
+    pub port: u16,
+    pub token: Option<str>,
+    pub group: Option<t3_relay.protocol.GroupConfig>,
+    pub verbose: bool,
+}
+
+/// Outcome of `start_daemon`.
+pub enum StartResult {
+    Started { pid: Option<u64>, log_path: str }
+    AlreadyRunning
+    PortInUse
+    Failed { message: str }
+}
+
+/// Status of the macOS `launchd` user agent for a given port.
+pub enum ServiceStatus {
+    Installed { plist_path: str, loaded: bool, relay_running: bool, relay_ready: bool }
+    NotInstalled { plist_path: str }
+}
+
+/// Error returned by `service_install` and `service_uninstall`.
+pub struct ServiceError {
+    pub message: str,
+}
+
+// ---- Path & label helpers ---------------------------------------------------
+
+/// Path to the per-port daemon log file (`~/.t3-relay/relay-<port>.log`).
+pub fn log_file_path(port: u16) -> str needs { std.sys.Env } {
+    std.path.join(t3_relay.server.state_dir(), "relay-$port.log")
+}
+
+/// Reverse-DNS `launchd` service label for `port` (`com.t3-relay.<port>`).
+pub fn service_label(port: u16) -> str {
+    "com.t3-relay.$port"
+}
+
+priv fn launch_agents_dir() -> str needs { std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) if !h.is_empty() => h,
+        _ => ".",
+    }
+    std.path.join(std.path.join(home, "Library"), "LaunchAgents")
+}
+
+/// Path to the per-port macOS LaunchAgent plist (`~/Library/LaunchAgents/com.t3-relay.<port>.plist`).
+pub fn service_plist_path(port: u16) -> str needs { std.sys.Env } {
+    std.path.join(launch_agents_dir(), "${service_label(port)}.plist")
+}
+
+// ---- Internal helpers -------------------------------------------------------
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn build_serve_args(cfg: StartConfig) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("serve")
+    args.push("-p")
+    args.push("${cfg.port}")
+    match cfg.group {
+        .None => {
+            args.push("--no-group")
+        },
+        .Some(g) => {
+            if g.title != "t3" {
+                args.push("--group-title")
+                args.push(g.title.clone())
+            }
+            if g.color != "cyan" {
+                args.push("--group-color")
+                args.push(g.color.clone())
+            }
+        },
+    }
+    if cfg.verbose {
+        args.push("-v")
+    }
+    args
+}
+
+priv fn build_child_env(token: Option<str>, log_path: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let vars = std.sys.Env.vars()
+    for entry in move vars {
+        if entry.0 != "T3_RELAY_TOKEN" && entry.0 != "T3_RELAY_LOG_FILE" {
+            out.push("${entry.0}=${entry.1}")
+        }
+    }
+    out.push("T3_RELAY_LOG_FILE=$log_path")
+    if token is .Some(tok) {
+        if !tok.is_empty() {
+            out.push("T3_RELAY_TOKEN=$tok")
+        }
+    }
+    out
+}
+
+priv fn read_pid_file(port: u16) -> Option<u64> needs { std.sys.Env, std.sys.Fs } {
+    let path = t3_relay.server.pid_file_path(port)
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let pid = try {
+        std.num.parse_u64(text.trim())?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if pid == 0 { .None } else { .Some(pid) }
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn format_exit_error(label: str, out: std.sys.Output) -> str {
+    let detail = out.stderr.trim()
+    let suffix = if !detail.is_empty() { ": $detail" } else { "" }
+    match out.status {
+        .Code { code } => "$label failed (exit $code)$suffix",
+        .Signal { number } => "$label terminated by signal $number$suffix",
+        .Unknown => "$label failed with unknown status$suffix",
+    }
+}
+
+priv fn run_cmd(program: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { ServiceError } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => fail ServiceError { message: "failed to execute $program: ${err.kind}" },
+    }
+}
+
+priv fn current_uid() -> str needs { std.sys.Process } fails { ServiceError } {
+    let args: Vec<str> = []
+    args.push("-u")
+    let out = run_cmd("/usr/bin/id", move args)?
+    if !exit_ok(out.status) {
+        fail ServiceError { message: format_exit_error("/usr/bin/id -u", out) }
+    }
+    let uid = out.stdout.trim()
+    if uid.is_empty() {
+        fail ServiceError { message: "/usr/bin/id -u returned empty output" }
+    }
+    uid
+}
+
+priv fn launchctl_bootout_quiet(domain: str, plist_path: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = []
+    args.push("bootout")
+    args.push(domain.clone())
+    args.push(plist_path.clone())
+    let cmd = std.sys.Command {
+        program: "/bin/launchctl",
+        args,
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0,
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match res {
+        .Ok(out) => exit_ok(out.status),
+        .Err(_) => false,
+    }
+}
+
+priv fn is_service_loaded(port: u16) -> bool needs { std.sys.Process } {
+    let uid = try {
+        current_uid()?
+    } catch {
+        ServiceError { .. } => return false,
+    }
+    let args: Vec<str> = []
+    args.push("print")
+    args.push("gui/$uid/${service_label(port)}")
+    let out = try {
+        run_cmd("/bin/launchctl", move args)?
+    } catch {
+        ServiceError { .. } => return false,
+    }
+    exit_ok(out.status)
+}
+
+// ---- Background daemon launcher ---------------------------------------------
+
+/// Starts `t3-relay serve` detached in the background and waits up to 3s for
+/// the loopback server to answer on `cfg.port`.
+pub fn start_daemon(cfg: StartConfig) -> StartResult needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    match t3_relay.server.probe_relay(cfg.port) {
+        .Ready { .. } | .WaitingForExtension => return .AlreadyRunning,
+        .NotRelay { .. } => return .PortInUse,
+        .Unreachable => (),
+    }
+
+    let dir = t3_relay.server.state_dir()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        err => return .Failed { message: "failed to create state dir $dir: ${err.kind}" },
+    }
+
+    let bin_path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        err => return .Failed { message: "failed to locate t3-relay binary: ${err.kind}" },
+    }
+
+    let log_path = log_file_path(cfg.port)
+    let sh_args: Vec<str> = []
+    sh_args.push("-c")
+    sh_args.push(r#"nohup "$@" </dev/null >>"$T3_RELAY_LOG_FILE" 2>&1 &"#)
+    sh_args.push("_")
+    sh_args.push(bin_path)
+    let serve_args = build_serve_args(cfg)
+    for arg in move serve_args {
+        sh_args.push(arg)
+    }
+
+    let env = build_child_env(cfg.token, log_path)
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: sh_args,
+        cwd: "",
+        env: .Some(env),
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0,
+    }
+    let spawn_out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => return .Failed { message: "failed to spawn background relay: ${err.kind}" },
+    }
+    match spawn_out.status {
+        .Code { code } if code == 0 => (),
+        .Code { code } => return .Failed { message: "background launcher exited with status $code (see $log_path)" },
+        .Signal { number } => return .Failed { message: "background launcher terminated by signal $number (see $log_path)" },
+        .Unknown => return .Failed { message: "background launcher exited abnormally (see $log_path)" },
+    }
+
+    let deadline = now_ms() + 3_000
+    loop {
+        match t3_relay.server.probe_relay(cfg.port) {
+            .Ready { .. } | .WaitingForExtension => {
+                let pid = read_pid_file(cfg.port)
+                return .Started { pid, log_path }
+            },
+            .NotRelay { status } => {
+                return .Failed { message: "port ${cfg.port} responded with HTTP $status (not t3-relay)" }
+            },
+            .Unreachable => (),
+        }
+        if now_ms() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .Failed { message: "t3-relay did not start on port ${cfg.port} within 3s (see $log_path)" }
+}
+
+// ---- macOS launchd user agent management ------------------------------------
+
+/// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) for plist values.
+pub fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == 0x27 {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Renders a valid macOS `launchd` XML plist for `t3-relay`.
+///
+/// The token (when configured) is placed strictly in `EnvironmentVariables`
+/// (`T3_RELAY_TOKEN`) and never in `ProgramArguments`.
+pub fn render_launchd_plist(bin_path: str, cfg: StartConfig, log_path: str) -> str {
+    let label = service_label(cfg.port)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push_str("<plist version=\"1.0\">\n")
+    out.push_str("<dict>\n")
+    out.push_str("  <key>Label</key>\n")
+    out.push_str("  <string>")
+    out.push_str(xml_escape(label))
+    out.push_str("</string>\n")
+    out.push_str("  <key>ProgramArguments</key>\n")
+    out.push_str("  <array>\n")
+    out.push_str("    <string>")
+    out.push_str(xml_escape(bin_path))
+    out.push_str("</string>\n")
+    let serve_args = build_serve_args(cfg)
+    for arg in move serve_args {
+        out.push_str("    <string>")
+        out.push_str(xml_escape(arg))
+        out.push_str("</string>\n")
+    }
+    out.push_str("  </array>\n")
+    if cfg.token is .Some(tok) {
+        if !tok.is_empty() {
+            out.push_str("  <key>EnvironmentVariables</key>\n")
+            out.push_str("  <dict>\n")
+            out.push_str("    <key>T3_RELAY_TOKEN</key>\n")
+            out.push_str("    <string>")
+            out.push_str(xml_escape(tok))
+            out.push_str("</string>\n")
+            out.push_str("  </dict>\n")
+        }
+    }
+    out.push_str("  <key>RunAtLoad</key>\n")
+    out.push_str("  <true/>\n")
+    out.push_str("  <key>KeepAlive</key>\n")
+    out.push_str("  <true/>\n")
+    out.push_str("  <key>StandardOutPath</key>\n")
+    out.push_str("  <string>")
+    out.push_str(xml_escape(log_path))
+    out.push_str("</string>\n")
+    out.push_str("  <key>StandardErrorPath</key>\n")
+    out.push_str("  <string>")
+    out.push_str(xml_escape(log_path))
+    out.push_str("</string>\n")
+    out.push_str("</dict>\n")
+    out.push_str("</plist>\n")
+    out.into_str_lossy()
+}
+
+/// Installs and bootstraps a macOS `launchd` user agent for `cfg.port`.
+/// Returns the written plist path.
+pub fn service_install(cfg: StartConfig) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { ServiceError } {
+    let sdir = t3_relay.server.state_dir()
+    try {
+        std.sys.Fs.make_dir_all(sdir)?
+    } catch {
+        err => fail ServiceError { message: "failed to create state dir $sdir: ${err.kind}" },
+    }
+
+    let agents_dir = launch_agents_dir()
+    try {
+        std.sys.Fs.make_dir_all(agents_dir)?
+    } catch {
+        err => fail ServiceError { message: "failed to create $agents_dir: ${err.kind}" },
+    }
+
+    let bin_path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        err => fail ServiceError { message: "failed to locate t3-relay binary: ${err.kind}" },
+    }
+
+    let log_path = log_file_path(cfg.port)
+    let plist_path = service_plist_path(cfg.port)
+    let content = render_launchd_plist(bin_path, cfg, log_path)
+    try {
+        std.sys.write_text(plist_path, content)?
+    } catch {
+        err => fail ServiceError { message: "failed to write $plist_path: ${err.kind}" },
+    }
+
+    let chmod_args: Vec<str> = []
+    chmod_args.push("600")
+    chmod_args.push(plist_path.clone())
+    let chmod_out = run_cmd("/bin/chmod", move chmod_args)?
+    if !exit_ok(chmod_out.status) {
+        fail ServiceError { message: format_exit_error("/bin/chmod 600", chmod_out) }
+    }
+
+    let uid = current_uid()?
+    let domain = "gui/$uid"
+    let _ = launchctl_bootout_quiet(domain, plist_path)
+
+    let boot_args: Vec<str> = []
+    boot_args.push("bootstrap")
+    boot_args.push(domain)
+    boot_args.push(plist_path.clone())
+    let boot_out = run_cmd("/bin/launchctl", move boot_args)?
+    if !exit_ok(boot_out.status) {
+        fail ServiceError { message: format_exit_error("launchctl bootstrap", boot_out) }
+    }
+    plist_path
+}
+
+/// Unloads and removes the macOS `launchd` user agent for `port`.
+/// Returns `true` if a plist file existed and was removed.
+pub fn service_uninstall(port: u16) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { ServiceError } {
+    let plist_path = service_plist_path(port)
+    let existed = try {
+        std.sys.Fs.exists(plist_path)?
+    } catch {
+        err => fail ServiceError { message: "failed to stat $plist_path: ${err.kind}" },
+    }
+
+    let uid = current_uid()?
+    let domain = "gui/$uid"
+    let _ = launchctl_bootout_quiet(domain, plist_path)
+
+    if !existed {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(plist_path)?
+    } catch {
+        err => fail ServiceError { message: "failed to remove $plist_path: ${err.kind}" },
+    }
+    true
+}
+
+/// Inspects installation, `launchd` load state, and loopback relay readiness for `port`.
+pub fn service_status(port: u16) -> ServiceStatus needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+} {
+    let plist_path = service_plist_path(port)
+    let exists_res: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(plist_path)
+    let installed = match exists_res {
+        .Ok(yes) => yes,
+        .Err(_) => false,
+    }
+    if !installed {
+        return .NotInstalled { plist_path }
+    }
+    let loaded = is_service_loaded(port)
+    let (relay_running, relay_ready) = match t3_relay.server.probe_relay(port) {
+        .Ready { .. } => (true, true),
+        .WaitingForExtension => (true, false),
+        .NotRelay { .. } | .Unreachable => (false, false),
+    }
+    .Installed { plist_path, loaded, relay_running, relay_ready }
+}

@@ -38,7 +38,19 @@ test "env fallbacks work and explicit CLI flags override them" {
     }
 }
 
-test "parses install, status, tabs, and stop subcommands" {
+test "parses start, service, install, status, tabs, and stop subcommands" {
+    let st_cmd = t3_relay.parse_args(["start", "-p", "9228", "--token", "tok", "--no-group"], .None, .None)?
+    assert st_cmd is .Start { port: 9228, token: .Some(t), group: .None, .. } && t == "tok"
+
+    let svc = t3_relay.parse_args(["service", "install", "-p", "9228"], .None, .None)?
+    assert svc is .Service { action: .Install, port: 9228, .. }
+
+    let svc_u = t3_relay.parse_args(["service", "uninstall"], .None, .None)?
+    assert svc_u is .Service { action: .Uninstall, port: 9224, .. }
+
+    let svc_s = t3_relay.parse_args(["service", "status", "-p", "9228"], .None, .None)?
+    assert svc_s is .Service { action: .Status, port: 9228, .. }
+
     let inst = t3_relay.parse_args(["install", "--dir", "/tmp/my-ext"], .None, .None)?
     assert inst is .Install { dir: .Some(d) } && d == "/tmp/my-ext"
 
@@ -50,6 +62,37 @@ test "parses install, status, tabs, and stop subcommands" {
 
     let sp = t3_relay.parse_args(["stop", "-p", "9229"], .None, .None)?
     assert sp is .Stop { port: 9229 }
+}
+
+test "parses native browser and mcp subcommands" {
+    let op = t3_relay.parse_args(["open", "https://example.com", "--json"], .None, .None)?
+    assert op is .Open { url, json: true, .. } && url == "https://example.com"
+
+    let ev = t3_relay.parse_args(["eval", "active", "document.title", "--await"], .None, .None)?
+    assert ev is .Eval { target, expression, await_promise: true, .. }
+        && target == "active"
+        && expression == "document.title"
+
+    let sh = t3_relay.parse_args(["screenshot", "PAGE42", "-o", "/tmp/a.jpg", "--jpeg", "--full-page"], .None, .None)?
+    assert sh is .Screenshot { target, out_path: .Some(p), format, full_page: true, .. }
+        && target == "PAGE42"
+        && p == "/tmp/a.jpg"
+        && format == "jpeg"
+
+    let sn = t3_relay.parse_args(["snapshot", "github"], .None, .None)?
+    assert sn is .Snapshot { target, .. } && target == "github"
+
+    let ck = t3_relay.parse_args(["click", "active", "button.save"], .None, .None)?
+    assert ck is .Click { target, selector, .. } && target == "active" && selector == "button.save"
+
+    let ty = t3_relay.parse_args(["type", "active", "input[name=q]", "blood", "--append"], .None, .None)?
+    assert ty is .TypeText { target, selector, text, clear_first: false, .. }
+        && target == "active"
+        && selector == "input[name=q]"
+        && text == "blood"
+
+    let mc = t3_relay.parse_args(["mcp", "-p", "9225"], .None, .None)?
+    assert mc is .Mcp { port: 9225 }
 }
 
 test "rejects invalid port and unknown subcommand" {

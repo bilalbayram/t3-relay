@@ -421,3 +421,50 @@ test "Target.getTargets returns tab and page entries for eligible tabs only" {
     assert msgs[0].contains("PAGE2")
     assert !msgs[0].contains("TAB1")
 }
+
+test "discarded tabs are NEVER woken on bulk setAutoAttach, ONLY on explicit single-tab attachToTarget" {
+    let h = Harness.new(.None)
+    let t_live = r#"{"tabId":10,"url":"https://live.example/","title":"Live","active":true,"windowId":1,"pinned":false,"groupId":-1,"discarded":false}"#
+    let t_sleep1 = r#"{"tabId":20,"url":"https://sleep1.example/","title":"Sleep 1","active":false,"windowId":1,"pinned":false,"groupId":-1,"discarded":true}"#
+    let t_sleep2 = r#"{"tabId":21,"url":"https://sleep2.example/","title":"Sleep 2","active":false,"windowId":1,"pinned":false,"groupId":-1,"discarded":true}"#
+    h.connect_ext(1, "[$t_live,$t_sleep1,$t_sleep2]")
+    assert h.bridge.eligible_tab_count() == 3
+    assert h.bridge.discarded_tab_count() == 2
+    let list_json = h.bridge.list_targets_json()
+    assert list_json.contains("\"discarded\":true")
+    assert list_json.contains("\"discarded\":false")
+
+    // Bulk Target.setAutoAttach must ONLY attach tab 10 (with no wake flag), leaving 20 & 21 untouched!
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":1,"method":"Target.setAutoAttach","params":{"autoAttach":true,"flatten":true}}"#)
+    let attaches = h.rpcs_of("attach")
+    assert attaches.len() == 1
+    assert attaches[0].contains("\"tabId\":10")
+    assert !attaches[0].contains("\"wake\":true")
+    h.ack_op(1, "attach", "{}")
+
+    // Explicit Target.attachToTarget on tab 20 wakes ONLY tab 20 (`"wake":true`).
+    h.send_cdp(conn, r#"{"id":2,"method":"Target.attachToTarget","params":{"targetId":"PAGE20","flatten":true}}"#)
+    let attaches2 = h.rpcs_of("attach")
+    assert attaches2.len() == 2
+    assert attaches2[1].contains("\"tabId\":20")
+    assert attaches2[1].contains("\"wake\":true")
+    h.ack_op(1, "attach", "{}")
+    assert h.bridge.discarded_tab_count() == 1
+}
+
+test "discarded attach error does not permanently ban a sleeping tab" {
+    let h = Harness.new(.None)
+    let t_sleep = r#"{"tabId":30,"url":"https://sleep.example/","title":"Sleep","active":false,"windowId":1,"pinned":false,"groupId":-1,"discarded":true}"#
+    h.connect_ext(1, "[$t_sleep]")
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":1,"method":"Target.attachToTarget","params":{"targetId":"PAGE30","flatten":true}}"#)
+    let rpcs = h.rpcs_of("attach")
+    assert rpcs.len() == 1
+    let rpc_id = std.json.Cursor.new(rpcs[0]).field("id")?.as_u64()?
+    h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$rpc_id,\"ok\":false,\"error\":\"tab is discarded\"}")
+    // Tab 30 must remain eligible (not banned) and retryable!
+    assert h.bridge.eligible_tab_count() == 1
+    h.send_cdp(conn, r#"{"id":2,"method":"Target.attachToTarget","params":{"targetId":"PAGE30","flatten":true}}"#)
+    assert h.rpcs_of("attach").len() == 2
+}

@@ -1,0 +1,384 @@
+/// Native stdio Model Context Protocol (MCP) server for `t3-relay`.
+///
+/// Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout (never writes logs to
+/// stdout) and drives the local `t3-relay` loopback CDP server directly via
+/// `t3_relay.cdp_client` with zero Node/Puppeteer dependencies.
+namespace t3_relay.mcp
+
+pub const PROTOCOL_VERSION: str = "2024-11-05"
+pub const SERVER_NAME: str = "t3-relay"
+pub const SERVER_VERSION: str = "0.1.0"
+
+pub const ERR_PARSE: i64 = -32700
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+
+priv fn finish_str(move out: std.bytes.Bytes) -> str {
+    try { out.into_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn jsonrpc_ok(id_raw: str, result_raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_raw.len() + 64)
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_str(id_raw)
+    out.push_str(r#","result":"#)
+    out.push_str(result_raw)
+    out.push_byte('}')
+    finish_str(move out)
+}
+
+priv fn jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 96)
+    out.push_str(r#"{"jsonrpc":"2.0","id":"#)
+    out.push_str(id_raw)
+    out.push_str(r#","error":{"code":"#)
+    out.push_i64(code)
+    out.push_str(r#","message":"#)
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    finish_str(move out)
+}
+
+priv fn tool_text_result(text: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 96)
+    out.push_str(r#"{"content":[{"type":"text","text":"#)
+    std.json.push_str(mut out, text)
+    if is_error {
+        out.push_str(r#"}],"isError":true}"#)
+    } else {
+        out.push_str("}]}")
+    }
+    finish_str(move out)
+}
+
+priv fn tool_image_result(base64_data: str, mime_type: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(base64_data.len() + 96)
+    out.push_str(r#"{"content":[{"type":"image","data":"#)
+    std.json.push_str(mut out, base64_data)
+    out.push_str(r#","mimeType":"#)
+    std.json.push_str(mut out, mime_type)
+    out.push_str("}]}")
+    finish_str(move out)
+}
+
+/// JSON payload for `tools/list`.
+pub fn tools_list_json() -> str {
+    r##"{"tools":[{"name":"relay_status","description":"Check whether t3-relay is running, connected to the browser extension, and how many eligible/discarded tabs are open.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},{"name":"list_tabs","description":"List all eligible Chrome/Helium tabs with id, title, url, active, and discarded flags. Never wakes discarded tabs.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},{"name":"open_tab","description":"Open a new browser tab at the given URL and return its targetId.","inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"URL to open (default: about:blank)"}},"required":["url"],"additionalProperties":false}},{"name":"close_tab","description":"Close a browser tab by targetId (PAGE<id>), numeric tab id, or URL/title substring.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target tab identifier or URL/title substring"}},"required":["target"],"additionalProperties":false}},{"name":"activate_tab","description":"Focus and activate a browser tab.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target tab identifier or URL/title substring"}},"required":["target"],"additionalProperties":false}},{"name":"navigate","description":"Navigate a browser tab to a new URL. Wakes only that specific tab if discarded.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target tab identifier, 'active', or URL/title substring"},"url":{"type":"string","description":"Destination URL"}},"required":["target","url"],"additionalProperties":false}},{"name":"eval_js","description":"Evaluate a JavaScript expression in a browser tab and return its JSON-serialized value.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target tab identifier, 'active', or URL/title substring"},"expression":{"type":"string","description":"JavaScript expression to evaluate"},"awaitPromise":{"type":"boolean","description":"Await returned Promise (default: true)"}},"required":["target","expression"],"additionalProperties":false}},{"name":"snapshot","description":"Capture a compact read-only snapshot of a page: URL, title, visible text excerpt, and interactive elements with CSS selectors.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target tab identifier, 'active', or URL/title substring"}},"required":["target"],"additionalProperties":false}},{"name":"screenshot","description":"Capture a PNG or JPEG screenshot of a browser tab. Writes to disk if path is given; otherwise returns an inline image block.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target tab identifier, 'active', or URL/title substring"},"path":{"type":"string","description":"Optional absolute file path to write the image bytes to"},"format":{"type":"string","enum":["png","jpeg"],"description":"Image format (default: png)"},"fullPage":{"type":"boolean","description":"Capture full scrollable page beyond viewport (default: false)"}},"required":["target"],"additionalProperties":false}},{"name":"click","description":"Scroll into view, focus, and click the first element matching a CSS selector in a tab.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target tab identifier, 'active', or URL/title substring"},"selector":{"type":"string","description":"CSS selector for the element to click"}},"required":["target","selector"],"additionalProperties":false}},{"name":"type_text","description":"Focus an input/textarea matching a CSS selector and enter text (dispatches input/change events for React/Vue compatibility).","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"Target tab identifier, 'active', or URL/title substring"},"selector":{"type":"string","description":"CSS selector for the input/textarea"},"text":{"type":"string","description":"Text to enter"},"clearFirst":{"type":"boolean","description":"Replace existing value instead of appending (default: true)"}},"required":["target","selector","text"],"additionalProperties":false}}]}"##
+}
+
+priv fn initialize_result_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str(r#"{"protocolVersion":"#)
+    std.json.push_str(mut out, PROTOCOL_VERSION)
+    out.push_str(r#","capabilities":{"tools":{}},"serverInfo":{"name":"#)
+    std.json.push_str(mut out, SERVER_NAME)
+    out.push_str(r#","version":"#)
+    std.json.push_str(mut out, SERVER_VERSION)
+    out.push_str("}}")
+    finish_str(move out)
+}
+
+priv fn arg_opt_str(args_raw: Option<str>, key: str) -> Option<str> {
+    t3_relay.protocol.raw_opt_str(args_raw, key)
+}
+
+priv fn arg_opt_bool(args_raw: Option<str>, key: str) -> Option<bool> {
+    t3_relay.protocol.raw_opt_bool(args_raw, key)
+}
+
+priv fn call_tool(
+    port: u16,
+    name: str,
+    args_raw: Option<str>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if name == "relay_status" {
+        return match t3_relay.server.probe_relay(port) {
+            .Ready { body } => {
+                let browser = try {
+                    std.json.Cursor.new(body).str_or("Browser", "Chrome/unknown")?
+                } catch {
+                    std.json.Bad { .. } => "Chrome/unknown",
+                }
+                let (tabs, discarded): (u64, u64) = match t3_relay.server.probe_http_get(port, "/health") {
+                    .Some((200, hbody)) => try {
+                        let hc = std.json.Cursor.new(hbody)
+                        (hc.u64_or("tabs", 0)?, hc.u64_or("discarded", 0)?)
+                    } catch {
+                        std.json.Bad { .. } => (0, 0),
+                    },
+                    _ => (0, 0),
+                }
+                let out = std.bytes.Bytes.with_capacity(224)
+                out.push_str(r#"{"running":true,"ready":true,"port":"#)
+                out.push_u64(port.to_u64())
+                out.push_str(r#","browser":"#)
+                std.json.push_str(mut out, browser)
+                out.push_str(r#","tabs":"#)
+                out.push_u64(tabs)
+                out.push_str(r#","discarded":"#)
+                out.push_u64(discarded)
+                out.push_str(r#","cdpUrl":"ws://127.0.0.1:"#)
+                out.push_u64(port.to_u64())
+                out.push_str("/cdp\"}")
+                tool_text_result(finish_str(move out), false)
+            },
+            .WaitingForExtension => tool_text_result("{\"running\":true,\"ready\":false,\"port\":$port}", false),
+            .NotRelay { status } => tool_text_result("Port $port responded with HTTP $status (not t3-relay)", true),
+            .Unreachable => tool_text_result("t3-relay is not running on 127.0.0.1:$port", true),
+        }
+    }
+    if name == "list_tabs" {
+        return match t3_relay.server.probe_http_get(port, "/json/list") {
+            .Some((200, body)) => tool_text_result(body, false),
+            _ => tool_text_result("t3-relay is not reachable on 127.0.0.1:$port", true),
+        }
+    }
+    if name == "open_tab" {
+        let url = arg_opt_str(args_raw, "url") ?? "about:blank"
+        return try {
+            let tid = t3_relay.cdp_client.open_tab(port, url)?
+            tool_text_result("{\"targetId\":\"$tid\"}", false)
+        } catch {
+            t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+        }
+    }
+    if name == "close_tab" {
+        let .Some(target) = arg_opt_str(args_raw, "target") else {
+            return tool_text_result("missing required argument 'target'", true)
+        }
+        return try {
+            let tid = t3_relay.cdp_client.close_tab(port, target)?
+            tool_text_result("{\"closed\":\"$tid\"}", false)
+        } catch {
+            t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+        }
+    }
+    if name == "activate_tab" {
+        let .Some(target) = arg_opt_str(args_raw, "target") else {
+            return tool_text_result("missing required argument 'target'", true)
+        }
+        return try {
+            let tab = t3_relay.cdp_client.activate_tab(port, target)?
+            tool_text_result("{\"activated\":\"${tab.id}\"}", false)
+        } catch {
+            t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+        }
+    }
+    if name == "navigate" {
+        let .Some(target) = arg_opt_str(args_raw, "target") else {
+            return tool_text_result("missing required argument 'target'", true)
+        }
+        let .Some(url) = arg_opt_str(args_raw, "url") else {
+            return tool_text_result("missing required argument 'url'", true)
+        }
+        return try {
+            let res = t3_relay.cdp_client.navigate_tab(port, target, url)?
+            tool_text_result(res, false)
+        } catch {
+            t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+        }
+    }
+    if name == "eval_js" {
+        let .Some(target) = arg_opt_str(args_raw, "target") else {
+            return tool_text_result("missing required argument 'target'", true)
+        }
+        let .Some(expr) = arg_opt_str(args_raw, "expression") else {
+            return tool_text_result("missing required argument 'expression'", true)
+        }
+        let await_promise = arg_opt_bool(args_raw, "awaitPromise") ?? true
+        return try {
+            let res = t3_relay.cdp_client.eval_js(port, target, expr, await_promise)?
+            tool_text_result(res, false)
+        } catch {
+            t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+        }
+    }
+    if name == "snapshot" {
+        let .Some(target) = arg_opt_str(args_raw, "target") else {
+            return tool_text_result("missing required argument 'target'", true)
+        }
+        return try {
+            let snap = t3_relay.cdp_client.snapshot_tab(port, target)?
+            tool_text_result(snap, false)
+        } catch {
+            t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+        }
+    }
+    if name == "screenshot" {
+        let .Some(target) = arg_opt_str(args_raw, "target") else {
+            return tool_text_result("missing required argument 'target'", true)
+        }
+        let format = arg_opt_str(args_raw, "format") ?? "png"
+        let full_page = arg_opt_bool(args_raw, "fullPage") ?? false
+        if arg_opt_str(args_raw, "path") is .Some(out_path) {
+            if !out_path.is_empty() {
+                return try {
+                    let n = t3_relay.cdp_client.screenshot_to_file(port, target, out_path, format, full_page)?
+                    tool_text_result("Saved $n bytes to $out_path", false)
+                } catch {
+                    t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+                }
+            }
+        }
+        return try {
+            let (b64, mime) = t3_relay.cdp_client.screenshot_base64(port, target, format, full_page)?
+            tool_image_result(b64, mime)
+        } catch {
+            t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+        }
+    }
+    if name == "click" {
+        let .Some(target) = arg_opt_str(args_raw, "target") else {
+            return tool_text_result("missing required argument 'target'", true)
+        }
+        let .Some(selector) = arg_opt_str(args_raw, "selector") else {
+            return tool_text_result("missing required argument 'selector'", true)
+        }
+        return try {
+            let res = t3_relay.cdp_client.click_selector(port, target, selector)?
+            tool_text_result(res, false)
+        } catch {
+            t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+        }
+    }
+    if name == "type_text" {
+        let .Some(target) = arg_opt_str(args_raw, "target") else {
+            return tool_text_result("missing required argument 'target'", true)
+        }
+        let .Some(selector) = arg_opt_str(args_raw, "selector") else {
+            return tool_text_result("missing required argument 'selector'", true)
+        }
+        let .Some(text) = arg_opt_str(args_raw, "text") else {
+            return tool_text_result("missing required argument 'text'", true)
+        }
+        let clear_first = arg_opt_bool(args_raw, "clearFirst") ?? true
+        return try {
+            let res = t3_relay.cdp_client.type_selector(port, target, selector, text, clear_first)?
+            tool_text_result(res, false)
+        } catch {
+            t3_relay.cdp_client.ClientError { message } => tool_text_result(message, true),
+        }
+    }
+    tool_text_result("Unknown tool: $name", true)
+}
+
+/// Processes a single JSON-RPC 2.0 request or notification line.
+/// Returns `.None` for notifications (no response should be written).
+pub fn handle_message(
+    port: u16,
+    raw_line: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() { return .None }
+    let root = std.json.Cursor.new(trimmed)
+    let id_opt: Option<str> = try {
+        match root.opt_field("id")? {
+            .Some(ic) => .Some(t3_relay.protocol.cursor_raw_str(ic)?),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => return .Some(jsonrpc_error("null", ERR_PARSE, "Invalid JSON")),
+    }
+    let method_opt: Option<str> = try {
+        root.opt_str("method")?
+    } catch {
+        std.json.Bad { .. } => return .Some(jsonrpc_error(id_opt ?? "null", ERR_INVALID_REQUEST, "Invalid request")),
+    }
+    let .Some(method) = method_opt else {
+        // Ignore stray responses; flag invalid objects that carry an id.
+        if id_opt is .Some(id_raw) {
+            return .Some(jsonrpc_error(id_raw, ERR_INVALID_REQUEST, "Missing method"))
+        }
+        return .None
+    }
+    // Notifications omit `id` and expect no reply.
+    let .Some(id_raw) = id_opt else { return .None }
+
+    if method == "initialize" {
+        return .Some(jsonrpc_ok(id_raw, initialize_result_json()))
+    }
+    if method == "ping" {
+        return .Some(jsonrpc_ok(id_raw, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(jsonrpc_ok(id_raw, tools_list_json()))
+    }
+    if method == "tools/call" {
+        let params_cur = try {
+            root.opt_field("params")?
+        } catch {
+            std.json.Bad { .. } => return .Some(jsonrpc_error(id_raw, ERR_INVALID_PARAMS, "Invalid params")),
+        }
+        let .Some(pc) = params_cur else {
+            return .Some(jsonrpc_error(id_raw, ERR_INVALID_PARAMS, "Missing params"))
+        }
+        let name_opt = try {
+            pc.opt_str("name")?
+        } catch {
+            std.json.Bad { .. } => return .Some(jsonrpc_error(id_raw, ERR_INVALID_PARAMS, "Invalid tool name")),
+        }
+        let .Some(tool_name) = name_opt else {
+            return .Some(jsonrpc_error(id_raw, ERR_INVALID_PARAMS, "Missing tool name"))
+        }
+        let args_raw: Option<str> = try {
+            match pc.opt_field("arguments")? {
+                .Some(ac) => .Some(t3_relay.protocol.cursor_raw_str(ac)?),
+                .None => .None,
+            }
+        } catch {
+            std.json.Bad { .. } => return .Some(jsonrpc_error(id_raw, ERR_INVALID_PARAMS, "Invalid tool arguments")),
+        }
+        let result = call_tool(port, tool_name, args_raw)
+        return .Some(jsonrpc_ok(id_raw, result))
+    }
+    .Some(jsonrpc_error(id_raw, ERR_METHOD_NOT_FOUND, "Method not found: $method"))
+}
+
+/// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
+pub fn serve_stdio(port: u16) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} {
+    std.sys.Process.ignore_sigpipe()
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        let total = buf.len()
+        let consumed = loop (at: u64 = 0) {
+            let nl = std.bytes.find_byte(buf, at, total, '\n')
+            if nl == total { break at }
+            let span = std.bytes.Span { off: at.to_u32(), len: (nl - at).to_u32() }
+            let line = std.text.from_utf8_slice(buf.view_span(span)) ?? ""
+            if handle_message(port, line) is .Some(reply) {
+                let wrote = try {
+                    std.sys.Stdio.write_out_or_broken_pipe("$reply\n")?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !wrote { return 0 }
+            }
+            continue(nl + 1)
+        }
+        if consumed > 0 { buf.consume(consumed) }
+        if n == 0 {
+            if !buf.is_empty() {
+                let tail = buf.to_str() ?? ""
+                if handle_message(port, tail) is .Some(reply) {
+                    let _ = std.sys.Stdio.write_out_or_broken_pipe("$reply\n") ?? false
+                }
+            }
+            break
+        }
+    }
+    0
+}

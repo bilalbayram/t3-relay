@@ -1,0 +1,120 @@
+/// Unit tests for daemon helpers, XML escaping, and macOS `launchd` plist rendering.
+namespace t3_relay.daemon_tests
+
+priv fn default_group() -> Option<t3_relay.protocol.GroupConfig> {
+    .Some(t3_relay.protocol.GroupConfig { title: "t3", color: "cyan" })
+}
+
+test "service_label formats reverse-DNS label per port" {
+    assert t3_relay.daemon.service_label(9224) == "com.t3-relay.9224"
+    assert t3_relay.daemon.service_label(9333) == "com.t3-relay.9333"
+    assert t3_relay.daemon.service_label(80) == "com.t3-relay.80"
+}
+
+test "xml_escape escapes all five XML special characters" {
+    assert t3_relay.daemon.xml_escape("") == ""
+    assert t3_relay.daemon.xml_escape("plain-text_123/path") == "plain-text_123/path"
+    assert t3_relay.daemon.xml_escape("<>&\"'") == "&lt;&gt;&amp;&quot;&apos;"
+    assert t3_relay.daemon.xml_escape("a & b < \"c\" > 'd'") == "a &amp; b &lt; &quot;c&quot; &gt; &apos;d&apos;"
+}
+
+test "render_launchd_plist default config omits optional flags and EnvironmentVariables" {
+    let cfg = t3_relay.daemon.StartConfig {
+        port: 9224,
+        token: .None,
+        group: default_group(),
+        verbose: false,
+    }
+    let plist = t3_relay.daemon.render_launchd_plist(
+        "/Users/alice/.local/bin/t3-relay",
+        cfg,
+        "/Users/alice/.t3-relay/relay-9224.log",
+    )
+    assert plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    assert plist.contains("<key>Label</key>\n  <string>com.t3-relay.9224</string>")
+    assert plist.contains("<string>/Users/alice/.local/bin/t3-relay</string>")
+    assert plist.contains("<string>serve</string>")
+    assert plist.contains("<string>-p</string>")
+    assert plist.contains("<string>9224</string>")
+    assert plist.contains("<key>RunAtLoad</key>\n  <true/>")
+    assert plist.contains("<key>KeepAlive</key>\n  <true/>")
+    assert plist.contains("<key>StandardOutPath</key>\n  <string>/Users/alice/.t3-relay/relay-9224.log</string>")
+    assert plist.contains("<key>StandardErrorPath</key>\n  <string>/Users/alice/.t3-relay/relay-9224.log</string>")
+    assert !plist.contains("--no-group")
+    assert !plist.contains("--group-title")
+    assert !plist.contains("--group-color")
+    assert !plist.contains("<string>-v</string>")
+    assert !plist.contains("--token")
+    assert !plist.contains("EnvironmentVariables")
+    assert !plist.contains("T3_RELAY_TOKEN")
+}
+
+test "render_launchd_plist includes --no-group when grouping is disabled" {
+    let cfg = t3_relay.daemon.StartConfig {
+        port: 9225,
+        token: .None,
+        group: .None,
+        verbose: false,
+    }
+    let plist = t3_relay.daemon.render_launchd_plist(
+        "/usr/local/bin/t3-relay",
+        cfg,
+        "/tmp/relay-9225.log",
+    )
+    assert plist.contains("<string>--no-group</string>")
+    assert !plist.contains("--group-title")
+    assert !plist.contains("--group-color")
+}
+
+test "render_launchd_plist includes custom --group-title, --group-color, and -v" {
+    let cfg = t3_relay.daemon.StartConfig {
+        port: 9226,
+        token: .None,
+        group: .Some(t3_relay.protocol.GroupConfig { title: "Ops & <Dev>", color: "purple" }),
+        verbose: true,
+    }
+    let plist = t3_relay.daemon.render_launchd_plist(
+        "/usr/local/bin/t3-relay",
+        cfg,
+        "/tmp/relay-9226.log",
+    )
+    assert plist.contains("<string>--group-title</string>\n    <string>Ops &amp; &lt;Dev&gt;</string>")
+    assert plist.contains("<string>--group-color</string>\n    <string>purple</string>")
+    assert plist.contains("<string>-v</string>")
+    assert !plist.contains("--no-group")
+}
+
+test "render_launchd_plist places token only in EnvironmentVariables and XML-escapes secrets and paths" {
+    let cfg = t3_relay.daemon.StartConfig {
+        port: 9333,
+        token: .Some("sec&<ret>\"'99"),
+        group: default_group(),
+        verbose: false,
+    }
+    let plist = t3_relay.daemon.render_launchd_plist(
+        "/Users/O'Brien & Co/bin/t3-relay",
+        cfg,
+        "/Users/O'Brien & Co/.t3-relay/relay-9333.log",
+    )
+
+    // Verify ProgramArguments contains the escaped binary path and NEVER contains the token.
+    let after_prog = plist.split_once("<key>ProgramArguments</key>")?
+    let prog_array = after_prog.after.split_once("</array>")?
+    assert prog_array.before.contains("<string>/Users/O&apos;Brien &amp; Co/bin/t3-relay</string>")
+    assert prog_array.before.contains("<string>serve</string>")
+    assert prog_array.before.contains("<string>9333</string>")
+    assert !prog_array.before.contains("--token")
+    assert !prog_array.before.contains("-t")
+    assert !prog_array.before.contains("sec")
+    assert !prog_array.before.contains("ret")
+
+    // Verify EnvironmentVariables contains the XML-escaped token under T3_RELAY_TOKEN.
+    let after_env = plist.split_once("<key>EnvironmentVariables</key>")?
+    let env_dict = after_env.after.split_once("</dict>")?
+    assert env_dict.before.contains("<key>T3_RELAY_TOKEN</key>")
+    assert env_dict.before.contains("<string>sec&amp;&lt;ret&gt;&quot;&apos;99</string>")
+
+    // Verify log paths are also XML-escaped.
+    assert plist.contains("<key>StandardOutPath</key>\n  <string>/Users/O&apos;Brien &amp; Co/.t3-relay/relay-9333.log</string>")
+    assert plist.contains("<key>StandardErrorPath</key>\n  <string>/Users/O&apos;Brien &amp; Co/.t3-relay/relay-9333.log</string>")
+}

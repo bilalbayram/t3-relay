@@ -1,0 +1,1210 @@
+/// Loopback CDP WebSocket client and high-level browser tab actions for `t3-relay`.
+///
+/// Built with zero external dependencies on Blood `std`:
+/// - RFC 6455 client framing (masked client -> server, unmasked server -> client,
+///   64-bit payload lengths up to 256 MiB for full-page screenshots, fragmentation,
+///   and automatic Pong replies to server keepalive Pings).
+/// - Pure tab resolution (`resolve_tab_in`) and HTTP `/json/list` discovery (`list_tabs`).
+/// - Self-contained high-level tab actions (`open_tab`, `close_tab`, `activate_tab`,
+///   `navigate_tab`, `eval_js`, `screenshot_base64`, `screenshot_to_file`,
+///   `snapshot_tab`, `click_selector`, `type_selector`) that cleanly attach, execute,
+///   detach, and close the WebSocket on both success and failure.
+namespace t3_relay.cdp_client
+
+const HANDSHAKE_TIMEOUT_MS: u64 = 5_000
+const DEFAULT_CMD_TIMEOUT_MS: u64 = 25_000
+const CLOSE_FLUSH_TIMEOUT_MS: u64 = 250
+const POLL_SLICE_NS: u64 = 200_000_000
+const CONN_POLL_TOKEN: u64 = 1
+
+/// Error returned by CDP client operations.
+pub struct ClientError {
+    pub message: str,
+}
+
+/// Summary of an eligible browser tab returned by `/json/list`.
+pub struct TabEntry {
+    pub id: str,
+    pub title: str,
+    pub url: str,
+    pub active: bool,
+    pub discarded: bool,
+}
+
+/// Stateful RFC 6455 frame reassembler for unmasked server -> client frames.
+pub struct ServerWsDecoder {
+    in_fragment: bool,
+    frag_buf: std.bytes.Bytes,
+}
+
+pub fn ServerWsDecoder.new() -> ServerWsDecoder {
+    ServerWsDecoder {
+        in_fragment: false,
+        frag_buf: std.bytes.Bytes.new(),
+    }
+}
+
+@derive(Copy)
+priv enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv struct CdpConn {
+    fd: i32,
+    poll: std.sys.Poller,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    dec: ServerWsDecoder,
+    next_id: i64,
+    closed: bool,
+}
+
+// ---- Pure tab discovery & resolution ----------------------------------------
+
+priv fn clone_tab(t: TabEntry) -> TabEntry {
+    TabEntry {
+        id: t.id.clone(),
+        title: t.title.clone(),
+        url: t.url.clone(),
+        active: t.active,
+        discarded: t.discarded,
+    }
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Fetches eligible browser tabs from `GET http://127.0.0.1:<port>/json/list`.
+pub fn list_tabs(port: u16) -> Vec<TabEntry> needs { std.sys.Net } fails { ClientError } {
+    let .Some((status, body)) = t3_relay.server.probe_http_get(port, "/json/list") else {
+        fail ClientError { message: "t3-relay is not reachable on http://127.0.0.1:$port" }
+    }
+    if status != 200 {
+        fail ClientError { message: "GET /json/list returned HTTP $status" }
+    }
+    let root = std.json.Cursor.new(body)
+    let tabs: Vec<TabEntry> = []
+    try {
+        let iter = root
+        loop {
+            match iter.next_elem()? {
+                .None => break,
+                .Some(elem) => {
+                    let id = elem.str_or("id", "")?
+                    let title = elem.str_or("title", "")?
+                    let url = elem.str_or("url", "")?
+                    let active = elem.bool_or("active", false)?
+                    let discarded = elem.bool_or("discarded", false)?
+                    tabs.push(TabEntry { id, title, url, active, discarded })
+                    continue
+                },
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail ClientError { message: "malformed JSON from /json/list" },
+    }
+    tabs
+}
+
+/// Resolves a target specifier (`""`, `"active"`, `"PAGE42"`, `"42"`, or case-insensitive
+/// URL/title substring) against a list of `TabEntry` values.
+pub fn resolve_tab_in(tabs: [TabEntry], spec: str) -> TabEntry fails { ClientError } {
+    if tabs.len == 0 {
+        fail ClientError { message: "no eligible browser tabs available" }
+    }
+    let trimmed = spec.trim()
+    let lower_spec = t3_relay.ws.ascii_lower(trimmed)
+
+    if trimmed.is_empty() || lower_spec == "active" {
+        for i in 0..tabs.len {
+            if tabs[i].active && !tabs[i].discarded {
+                return clone_tab(tabs[i])
+            }
+        }
+        for i in 0..tabs.len {
+            if !tabs[i].discarded {
+                return clone_tab(tabs[i])
+            }
+        }
+        return clone_tab(tabs[0])
+    }
+
+    // Exact match on target id (e.g. "PAGE42").
+    for i in 0..tabs.len {
+        if tabs[i].id == trimmed {
+            return clone_tab(tabs[i])
+        }
+    }
+
+    // Bare numeric tab id (e.g. "42" -> "PAGE42").
+    if is_ascii_digits(trimmed) {
+        let want = "PAGE$trimmed"
+        for i in 0..tabs.len {
+            if tabs[i].id == want {
+                return clone_tab(tabs[i])
+            }
+        }
+        fail ClientError { message: "no tab matching '$spec' (expected $want)" }
+    }
+
+    // Case-insensitive substring match against URL or title, preferring non-discarded tabs.
+    let discarded_fallback: Option<u64> = .None
+    for i in 0..tabs.len {
+        let url_l = t3_relay.ws.ascii_lower(tabs[i].url)
+        let title_l = t3_relay.ws.ascii_lower(tabs[i].title)
+        if url_l.contains(lower_spec) || title_l.contains(lower_spec) {
+            if !tabs[i].discarded {
+                return clone_tab(tabs[i])
+            }
+            if discarded_fallback.is_none() {
+                discarded_fallback = .Some(i)
+            }
+        }
+    }
+    if discarded_fallback is .Some(idx) {
+        return clone_tab(tabs[idx])
+    }
+    fail ClientError { message: "no tab matching '$spec'" }
+}
+
+/// Queries `/json/list` on `127.0.0.1:<port>` and resolves `spec` to a matching tab.
+pub fn resolve_tab(port: u16, spec: str) -> TabEntry needs { std.sys.Net } fails { ClientError } {
+    let tabs = list_tabs(port)?
+    resolve_tab_in(tabs.view_of(), spec)?
+}
+
+// ---- RFC 6455 WebSocket client framing & handshake --------------------------
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 { return .None }
+    let limit = buf.len - 3
+    for i in 0..limit {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Encodes a masked client -> server RFC 6455 frame directly onto `out`.
+/// Supports 7-bit (< 126), 16-bit (<= 65535), and 64-bit extended payload lengths.
+pub fn encode_client_frame(
+    mut out: std.bytes.Bytes,
+    opcode: u8,
+    payload: [u8],
+    mask: [u8; 4],
+) {
+    out.push_byte(0x80 | (opcode & 0x0f))
+    let len = payload.len
+    if len < 126 {
+        out.push_byte(0x80 | len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(len)
+    }
+    out.push_byte(mask[0])
+    out.push_byte(mask[1])
+    out.push_byte(mask[2])
+    out.push_byte(mask[3])
+    for i in 0..len {
+        let k = match i & 3 {
+            0 => mask[0],
+            1 => mask[1],
+            2 => mask[2],
+            _ => mask[3],
+        }
+        out.push_byte(payload[i] ^ k)
+    }
+}
+
+/// Decodes unmasked server -> client RFC 6455 frames from `rx` into `events`.
+/// Enforces RFC 6455 §5.1 (rejects masked server frames), reassembles fragmented
+/// data frames with interleaved Ping/Pong/Close control frames, and handles 64-bit
+/// payloads up to `max_payload`. Returns `(consumed_bytes, protocol_ok)`.
+pub fn decode_server_frames(
+    rx: [u8],
+    max_payload: u64,
+    mut dec: ServerWsDecoder,
+    mut events: Vec<t3_relay.ws.WsEvent>,
+) -> (u64, bool) {
+    let total_len = rx.len
+    loop (offset: u64 = 0) {
+        if offset >= total_len { break (offset, true) }
+        match t3_relay.ws.decode_frame(rx[offset..total_len], max_payload) {
+            .Incomplete => break (offset, true),
+            .TooLarge => break (offset, false),
+            .ProtocolError => break (offset, false),
+            .Frame { fin, opcode, masked, payload, consumed } => {
+                // RFC 6455 §5.1: client MUST fail connection upon masked server frame.
+                if masked { break (offset, false) }
+                if opcode == t3_relay.ws.OP_PING {
+                    events.push(.Ping { payload })
+                    continue(offset + consumed)
+                }
+                if opcode == t3_relay.ws.OP_PONG {
+                    events.push(.Pong { payload })
+                    continue(offset + consumed)
+                }
+                if opcode == t3_relay.ws.OP_CLOSE {
+                    let code: u16 = if payload.len() >= 2 {
+                        (payload[0].to_u16() << 8) | payload[1].to_u16()
+                    } else {
+                        1000
+                    }
+                    events.push(.Close { code })
+                    continue(offset + consumed)
+                }
+                if opcode == t3_relay.ws.OP_TEXT || opcode == t3_relay.ws.OP_BINARY {
+                    if dec.in_fragment { break (offset, false) }
+                    if fin {
+                        let text = try {
+                            std.text.from_utf8(payload)?
+                        } catch {
+                            std.Malformed { .. } => break (offset, false),
+                        }
+                        events.push(.Text { text })
+                    } else {
+                        dec.in_fragment = true
+                        dec.frag_buf.clear()
+                        dec.frag_buf.push_bytes(payload)
+                    }
+                    continue(offset + consumed)
+                }
+                if opcode == t3_relay.ws.OP_CONT {
+                    if !dec.in_fragment { break (offset, false) }
+                    if dec.frag_buf.len() + payload.len() > max_payload { break (offset, false) }
+                    dec.frag_buf.push_bytes(payload)
+                    if fin {
+                        dec.in_fragment = false
+                        let text = try {
+                            dec.frag_buf.to_str()?
+                        } catch {
+                            std.Malformed { .. } => break (offset, false),
+                        }
+                        dec.frag_buf.clear()
+                        events.push(.Text { text })
+                    }
+                    continue(offset + consumed)
+                }
+                break (offset, false)
+            },
+        }
+    }
+}
+
+/// Verifies an HTTP/1.1 `101` WebSocket handshake response and checks that
+/// `Sec-WebSocket-Accept` matches `expected_accept`.
+/// Returns total header bytes consumed (including `\r\n\r\n`) so pipelined server
+/// frames immediately following the headers are preserved.
+pub fn verify_ws_handshake(raw: [u8], expected_accept: str) -> Option<u64> {
+    let .Some(header_end) = find_header_end(raw) else { return .None }
+    if header_end > t3_relay.ws.MAX_HTTP_HEADER_BYTES { return .None }
+    let head = try {
+        std.text.from_utf8_slice(raw[0..header_end])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .None }
+    let status_parts = lines[0].split(" ")
+    if status_parts.len() < 2 { return .None }
+    if !status_parts[0].starts_with("HTTP/") { return .None }
+    if status_parts[1] != "101" { return .None }
+
+    let accept_matched = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let kv = try {
+            line.split_once(":")?
+        } catch {
+            std.NotFound {} => return .None,
+        }
+        let name = t3_relay.ws.ascii_lower(kv.before.trim())
+        let value = kv.after.trim()
+        if name == "sec-websocket-accept" {
+            if value == expected_accept {
+                accept_matched = true
+            } else {
+                return .None
+            }
+        }
+    }
+    if !accept_matched { return .None }
+    .Some(header_end + 4)
+}
+
+// ---- Low-level non-blocking WS connection -----------------------------------
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
+        if n == 0 { .Ended } else { .Moved { n } }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: IoStep = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn random_mask() -> [u8; 4] needs { std.sys.Random } {
+    try {
+        let raw = std.sys.Random.bytes(4)?
+        if raw.len() >= 4 {
+            [raw[0], raw[1], raw[2], raw[3]]
+        } else {
+            [0x37, 0xfa, 0x21, 0x3d]
+        }
+    } catch {
+        std.os.Errno { .. } => [0x37, 0xfa, 0x21, 0x3d],
+    }
+}
+
+priv fn CdpConn.close_raw(mut conn: CdpConn) needs { std.sys.Net, std.sys.Poll } {
+    if conn.closed { return }
+    conn.closed = true
+    std.sys.Poll.deregister(mut conn.poll, conn.fd) ?? ()
+    std.sys.Poll.close(mut conn.poll) ?? ()
+    close_fd(conn.fd)
+}
+
+priv fn CdpConn.set_interest(
+    mut conn: CdpConn,
+    interest: std.sys.Interest,
+) needs { std.sys.Poll } fails { ClientError } {
+    try {
+        std.sys.Poll.modify(mut conn.poll, conn.fd, std.sys.Token { raw: CONN_POLL_TOKEN }, interest)?
+    } catch {
+        err => fail ClientError { message: "poll modify failed: ${err.kind}" },
+    }
+}
+
+priv fn wait_slice_ns(deadline_ms: u64) -> Option<u64> needs { std.sys.Clock } {
+    let cur = now_ms()
+    if cur >= deadline_ms { return .None }
+    let rem_ms = deadline_ms - cur
+    let rem_ns = rem_ms * 1_000_000
+    if rem_ns > POLL_SLICE_NS {
+        .Some(POLL_SLICE_NS)
+    } else {
+        .Some(rem_ns)
+    }
+}
+
+priv fn CdpConn.flush_outbox(
+    mut conn: CdpConn,
+    deadline_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    if conn.outbox.is_empty() { return }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(8)
+    let watching_write = false
+    loop {
+        if conn.outbox.is_empty() { break }
+        match write_some(conn.fd, conn.outbox, 0) {
+            .Moved { n } => {
+                conn.outbox.consume(n)
+                continue
+            },
+            .Blocked => {
+                let .Some(wait_ns) = wait_slice_ns(deadline_ms) else {
+                    fail ClientError { message: "timed out writing to relay socket" }
+                }
+                if !watching_write {
+                    conn.set_interest(std.sys.Interest.of(.Readable).with(.Writable))?
+                    watching_write = true
+                }
+                let wait_ok: bool = try {
+                    let _ = std.sys.Poll.wait(mut conn.poll, mut ready, .Some(wait_ns))?
+                    true
+                } catch {
+                    std.sys.IoError { kind, .. } => kind.is_interrupted(),
+                }
+                if !wait_ok {
+                    fail ClientError { message: "poll wait failed while writing to relay" }
+                }
+                for i in 0..ready.len() {
+                    let ev = ready[i]
+                    if (ev.hangup || ev.error) && !ev.writable {
+                        fail ClientError { message: "relay closed socket while writing" }
+                    }
+                }
+                continue
+            },
+            .Ended | .Failed => fail ClientError { message: "failed writing to relay socket" },
+        }
+    }
+    if watching_write {
+        conn.set_interest(std.sys.Interest.of(.Readable))?
+    }
+}
+
+priv fn CdpConn.read_more(
+    mut conn: CdpConn,
+    deadline_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let ready = Vec.with_capacity<std.sys.PollEvent>(8)
+    loop {
+        match read_some(conn.fd, mut conn.inbox) {
+            .Moved { .. } => {
+                // Opportunistically drain additional buffered chunks for large screenshots.
+                for _ in 0..15 {
+                    match read_some(conn.fd, mut conn.inbox) {
+                        .Moved { .. } => continue,
+                        _ => break,
+                    }
+                }
+                return
+            },
+            .Ended => fail ClientError { message: "relay closed WebSocket connection" },
+            .Failed => fail ClientError { message: "failed reading from relay socket" },
+            .Blocked => {
+                let .Some(wait_ns) = wait_slice_ns(deadline_ms) else {
+                    fail ClientError { message: "timed out waiting for relay response" }
+                }
+                let wait_ok: bool = try {
+                    let _ = std.sys.Poll.wait(mut conn.poll, mut ready, .Some(wait_ns))?
+                    true
+                } catch {
+                    std.sys.IoError { kind, .. } => kind.is_interrupted(),
+                }
+                if !wait_ok {
+                    fail ClientError { message: "poll wait failed while reading from relay" }
+                }
+                for i in 0..ready.len() {
+                    let ev = ready[i]
+                    if (ev.hangup || ev.error) && !ev.readable {
+                        fail ClientError { message: "relay closed WebSocket connection" }
+                    }
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn CdpConn.send_frame(
+    mut conn: CdpConn,
+    opcode: u8,
+    payload: [u8],
+    deadline_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    encode_client_frame(mut conn.outbox, opcode, payload, random_mask())
+    conn.flush_outbox(deadline_ms)?
+}
+
+priv fn CdpConn.close(mut conn: CdpConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if conn.closed { return }
+    let body = std.bytes.Bytes.with_capacity(2)
+    body.push_u16_be(1000)
+    let deadline = now_ms() + CLOSE_FLUSH_TIMEOUT_MS
+    let _ = try {
+        conn.send_frame(t3_relay.ws.OP_CLOSE, body, deadline)?
+        true
+    } catch {
+        ClientError { .. } => false,
+    }
+    conn.close_raw()
+}
+
+priv fn CdpConn.connect(
+    port: u16,
+) -> CdpConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let nonce = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { .. } => fail ClientError { message: "failed to generate WebSocket handshake nonce" },
+    }
+    let ws_key = std.enc.base64_str(nonce, std.enc.Base64.Standard)
+    let expected_accept = t3_relay.ws.accept_key(ws_key)
+
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    let sock = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        err => fail ClientError { message: "failed to connect to 127.0.0.1:$port: ${err.kind}" },
+    }
+    let nb_ok: bool = try {
+        std.sys.Net.set_nonblocking(sock, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let fd = std.os.into_raw(move sock)
+    if !nb_ok {
+        close_fd(fd)
+        fail ClientError { message: "failed to configure non-blocking socket" }
+    }
+
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            close_fd(fd)
+            fail ClientError { message: "failed to open poller: ${err.kind}" }
+        },
+    }
+    let reg_ok: bool = try {
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: CONN_POLL_TOKEN }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_fd(fd)
+        fail ClientError { message: "failed to register socket in poller" }
+    }
+
+    let conn = CdpConn {
+        fd,
+        poll,
+        inbox: std.bytes.Bytes.with_capacity(8192),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        dec: ServerWsDecoder.new(),
+        next_id: 0,
+        closed: false,
+    }
+    conn.outbox.push_str("GET /cdp HTTP/1.1\r\n")
+    conn.outbox.push_str("Host: 127.0.0.1:$port\r\n")
+    conn.outbox.push_str("Upgrade: websocket\r\n")
+    conn.outbox.push_str("Connection: Upgrade\r\n")
+    conn.outbox.push_str("Sec-WebSocket-Key: ")
+    conn.outbox.push_str(ws_key)
+    conn.outbox.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n")
+
+    let deadline = now_ms() + HANDSHAKE_TIMEOUT_MS
+    try {
+        conn.flush_outbox(deadline)?
+        loop {
+            if find_header_end(conn.inbox.view_of()).is_some() {
+                let .Some(consumed) = verify_ws_handshake(conn.inbox.view_of(), expected_accept) else {
+                    fail ClientError { message: "WebSocket handshake rejected by 127.0.0.1:$port/cdp" }
+                }
+                conn.inbox.consume(consumed)
+                break
+            }
+            if conn.inbox.len() > t3_relay.ws.MAX_HTTP_HEADER_BYTES {
+                fail ClientError { message: "WebSocket handshake response headers too large" }
+            }
+            conn.read_more(deadline)?
+            continue
+        }
+    } catch {
+        err => {
+            conn.close_raw()
+            fail err
+        },
+    }
+    conn
+}
+
+// ---- JSON & CDP RPC helpers -------------------------------------------------
+
+priv fn finish_json(move out: std.bytes.Bytes) -> str {
+    try { out.into_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn encode_cdp_request(
+    id: i64,
+    method: str,
+    session_id: Option<str>,
+    params_raw: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str(r#"{"id":"#)
+    out.push_i64(id)
+    if session_id is .Some(sid) {
+        out.push_str(r#","sessionId":"#)
+        std.json.push_str(mut out, sid)
+    }
+    out.push_str(r#","method":"#)
+    std.json.push_str(mut out, method)
+    if params_raw is .Some(raw) {
+        out.push_str(r#","params":"#)
+        out.push_str(raw)
+    }
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+priv fn encode_kv1_str(key: str, val: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + val.len())
+    out.push_byte('{')
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, val)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+priv fn parse_required_str(raw: str, key: str, context: str) -> str fails { ClientError } {
+    let root = std.json.Cursor.new(raw)
+    let val = try {
+        root.field(key)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail ClientError { message: "$context response missing '$key'" },
+    }
+    val
+}
+
+priv fn CdpConn.send_command(
+    mut conn: CdpConn,
+    method: str,
+    session_id: Option<str>,
+    params_raw: Option<str>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    conn.next_id += 1
+    let cmd_id = conn.next_id
+    let req = encode_cdp_request(cmd_id, method, session_id, params_raw)
+    let deadline = now_ms() + DEFAULT_CMD_TIMEOUT_MS
+    conn.send_frame(t3_relay.ws.OP_TEXT, req, deadline)?
+
+    loop {
+        if !conn.inbox.is_empty() {
+            let events: Vec<t3_relay.ws.WsEvent> = []
+            let (consumed, ok) = decode_server_frames(
+                conn.inbox.view_of(),
+                t3_relay.ws.MAX_PAYLOAD_BYTES,
+                mut conn.dec,
+                mut events,
+            )
+            if consumed > 0 {
+                conn.inbox.consume(consumed)
+            }
+            if !ok {
+                fail ClientError { message: "WebSocket protocol error while waiting for $method" }
+            }
+            for ev in move events {
+                match ev {
+                    .Ping { payload } => {
+                        conn.send_frame(t3_relay.ws.OP_PONG, payload, deadline)?
+                    },
+                    .Pong { .. } => (),
+                    .Close { code } => {
+                        fail ClientError { message: "relay closed WebSocket (code $code) during $method" }
+                    },
+                    .Text { text } => {
+                        let root = std.json.Cursor.new(text)
+                        let got_id: Option<i64> = try {
+                            root.opt_i64("id")?
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        if got_id is .Some(id) {
+                            if id == cmd_id {
+                                let err_msg: Option<str> = try {
+                                    match root.opt_field("error")? {
+                                        .Some(ec) => .Some(ec.str_or("message", "CDP error")?),
+                                        .None => .None,
+                                    }
+                                } catch {
+                                    std.json.Bad { .. } => .None,
+                                }
+                                if err_msg is .Some(msg) {
+                                    fail ClientError { message: "CDP $method failed: $msg" }
+                                }
+                                let result_str: str = try {
+                                    match root.opt_field("result")? {
+                                        .Some(rc) => t3_relay.protocol.cursor_raw_str(rc)?,
+                                        .None => "{}",
+                                    }
+                                } catch {
+                                    std.json.Bad { .. } => "{}",
+                                }
+                                return result_str
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        if now_ms() >= deadline {
+            fail ClientError { message: "timed out waiting for CDP response to $method" }
+        }
+        conn.read_more(deadline)?
+        continue
+    }
+}
+
+priv fn detach_tab(
+    mut conn: CdpConn,
+    session_id: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let params = encode_kv1_str("sessionId", session_id)
+    let _ = try {
+        let _ = conn.send_command("Target.detachFromTarget", .None, .Some(params))?
+        true
+    } catch {
+        ClientError { .. } => false,
+    }
+}
+
+priv fn attach_tab(
+    mut conn: CdpConn,
+    target_id: str,
+    claim: bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let params = std.bytes.Bytes.with_capacity(64 + target_id.len())
+    params.push_str(r#"{"targetId":"#)
+    std.json.push_str(mut params, target_id)
+    params.push_str(r#","flatten":true}"#)
+    let res = conn.send_command("Target.attachToTarget", .None, .Some(finish_json(move params)))?
+    let session_id = parse_required_str(res, "sessionId", "Target.attachToTarget")?
+    if claim {
+        try {
+            let _ = conn.send_command("T3.claimTarget", .Some(session_id.clone()), .None)?
+        } catch {
+            err => {
+                detach_tab(mut conn, session_id)
+                fail err
+            },
+        }
+    }
+    session_id
+}
+
+priv fn eval_js_on_session(
+    mut conn: CdpConn,
+    session_id: str,
+    expression: str,
+    await_promise: bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let params = std.bytes.Bytes.with_capacity(96 + expression.len())
+    params.push_str(r#"{"expression":"#)
+    std.json.push_str(mut params, expression)
+    params.push_str(r#","returnByValue":true,"awaitPromise":"#)
+    params.push_str(if await_promise { "true" } else { "false" })
+    params.push_byte('}')
+
+    let raw = conn.send_command("Runtime.evaluate", .Some(session_id.clone()), .Some(finish_json(move params)))?
+    let root = std.json.Cursor.new(raw)
+
+    let exc_msg: Option<str> = try {
+        match root.opt_field("exceptionDetails")? {
+            .Some(ex) => {
+                let detail: Option<str> = try {
+                    match ex.opt_field("exception")? {
+                        .Some(exc_obj) => match exc_obj.opt_str("description")? {
+                            .Some(d) if !d.is_empty() => .Some(d),
+                            _ => match exc_obj.opt_field("value")? {
+                                .Some(vc) => .Some(t3_relay.protocol.cursor_raw_str(vc)?),
+                                .None => .None,
+                            },
+                        },
+                        .None => .None,
+                    }
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match detail {
+                    .Some(d) => .Some(d),
+                    .None => .Some(ex.str_or("text", "JavaScript evaluation exception")?),
+                }
+            },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if exc_msg is .Some(msg) {
+        fail ClientError { message: msg }
+    }
+
+    let out: str = try {
+        match root.opt_field("result")? {
+            .Some(r) => match r.opt_field("value")? {
+                .Some(val_cur) => t3_relay.protocol.cursor_raw_str(val_cur)?,
+                .None => match r.opt_str("unserializableValue")? {
+                    .Some(uv) => uv,
+                    .None => match r.opt_str("description")? {
+                        .Some(desc) => desc,
+                        .None => "undefined",
+                    },
+                },
+            },
+            .None => "undefined",
+        }
+    } catch {
+        std.json.Bad { .. } => fail ClientError { message: "malformed Runtime.evaluate response" },
+    }
+    out
+}
+
+// ---- High-level public CDP actions ------------------------------------------
+
+/// Opens a new browser tab at `url` (defaults to `about:blank`) and returns its `targetId`.
+pub fn open_tab(
+    port: u16,
+    url: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let conn = CdpConn.connect(port)?
+    let target_id = try {
+        let target_url = if url.is_empty() { "about:blank" } else { url }
+        let params = encode_kv1_str("url", target_url)
+        let raw = conn.send_command("Target.createTarget", .None, .Some(params))?
+        parse_required_str(raw, "targetId", "Target.createTarget")?
+    } catch {
+        err => {
+            conn.close()
+            fail err
+        },
+    }
+    conn.close()
+    target_id
+}
+
+/// Resolves `target`, closes it via `Target.closeTarget`, and returns the closed `targetId`.
+pub fn close_tab(
+    port: u16,
+    target: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tab = resolve_tab(port, target)?
+    let conn = CdpConn.connect(port)?
+    try {
+        let params = encode_kv1_str("targetId", tab.id)
+        let _ = conn.send_command("Target.closeTarget", .None, .Some(params))?
+    } catch {
+        err => {
+            conn.close()
+            fail err
+        },
+    }
+    conn.close()
+    tab.id
+}
+
+/// Resolves `target`, focuses/activates it via `Target.activateTarget`, and returns its `TabEntry`.
+pub fn activate_tab(
+    port: u16,
+    target: str,
+) -> TabEntry needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tab = resolve_tab(port, target)?
+    let conn = CdpConn.connect(port)?
+    try {
+        let params = encode_kv1_str("targetId", tab.id)
+        let _ = conn.send_command("Target.activateTarget", .None, .Some(params))?
+    } catch {
+        err => {
+            conn.close()
+            fail err
+        },
+    }
+    conn.close()
+    tab
+}
+
+/// Attaches and claims `target`, calls `Page.enable` + `Page.navigate`, and returns the raw JSON result.
+pub fn navigate_tab(
+    port: u16,
+    target: str,
+    url: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tab = resolve_tab(port, target)?
+    let conn = CdpConn.connect(port)?
+    let sid = try {
+        attach_tab(mut conn, tab.id, true)?
+    } catch {
+        err => {
+            conn.close()
+            fail err
+        },
+    }
+    let res = try {
+        let _ = conn.send_command("Page.enable", .Some(sid.clone()), .None)?
+        let params = encode_kv1_str("url", url)
+        conn.send_command("Page.navigate", .Some(sid.clone()), .Some(params))?
+    } catch {
+        err => {
+            detach_tab(mut conn, sid)
+            conn.close()
+            fail err
+        },
+    }
+    detach_tab(mut conn, sid)
+    conn.close()
+    res
+}
+
+/// Evaluates `expression` in `target` via `Runtime.evaluate` (`returnByValue: true`).
+/// Fails with the exception message if `exceptionDetails` is returned; otherwise returns
+/// the JSON representation of `result.value`, `result.description`, or `"undefined"`.
+pub fn eval_js(
+    port: u16,
+    target: str,
+    expression: str,
+    await_promise: bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tab = resolve_tab(port, target)?
+    let conn = CdpConn.connect(port)?
+    let sid = try {
+        attach_tab(mut conn, tab.id, false)?
+    } catch {
+        err => {
+            conn.close()
+            fail err
+        },
+    }
+    let out = try {
+        eval_js_on_session(mut conn, sid, expression, await_promise)?
+    } catch {
+        err => {
+            detach_tab(mut conn, sid)
+            conn.close()
+            fail err
+        },
+    }
+    detach_tab(mut conn, sid)
+    conn.close()
+    out
+}
+
+/// Captures a screenshot of `target` in `"png"` or `"jpeg"` format and returns `(base64_data, mime_type)`.
+pub fn screenshot_base64(
+    port: u16,
+    target: str,
+    format: str,
+    full_page: bool,
+) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let fmt_lower = t3_relay.ws.ascii_lower(format.trim())
+    let (cdp_fmt, mime) = if fmt_lower.is_empty() || fmt_lower == "png" {
+        ("png", "image/png")
+    } else if fmt_lower == "jpeg" || fmt_lower == "jpg" {
+        ("jpeg", "image/jpeg")
+    } else {
+        fail ClientError { message: "unsupported screenshot format '$format' (expected png or jpeg)" }
+    }
+
+    let tab = resolve_tab(port, target)?
+    let conn = CdpConn.connect(port)?
+    let sid = try {
+        attach_tab(mut conn, tab.id, false)?
+    } catch {
+        err => {
+            conn.close()
+            fail err
+        },
+    }
+    let data = try {
+        let params = std.bytes.Bytes.with_capacity(64)
+        params.push_str(r#"{"format":"#)
+        std.json.push_str(mut params, cdp_fmt)
+        if full_page {
+            params.push_str(r#","captureBeyondViewport":true"#)
+        }
+        params.push_byte('}')
+        let raw = conn.send_command("Page.captureScreenshot", .Some(sid.clone()), .Some(finish_json(move params)))?
+        parse_required_str(raw, "data", "Page.captureScreenshot")?
+    } catch {
+        err => {
+            detach_tab(mut conn, sid)
+            conn.close()
+            fail err
+        },
+    }
+    detach_tab(mut conn, sid)
+    conn.close()
+    (data, mime)
+}
+
+/// Captures a screenshot of `target`, decodes the base64 payload, writes raw image bytes
+/// to `out_path`, and returns the number of bytes written.
+pub fn screenshot_to_file(
+    port: u16,
+    target: str,
+    out_path: str,
+    format: str,
+    full_page: bool,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { ClientError } {
+    let (b64, _) = screenshot_base64(port, target, format, full_page)?
+    let raw = try {
+        std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail ClientError { message: "failed to decode screenshot base64 payload" },
+    }
+    let byte_len = raw.len()
+    try {
+        std.sys.Fs.write(out_path, raw)?
+    } catch {
+        err => fail ClientError { message: "failed to write screenshot to '$out_path': ${err.kind}" },
+    }
+    byte_len
+}
+
+const SNAPSHOT_JS: str = r##"(() => {
+  const esc = s => (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(s) : String(s).replace(/([^\w-])/g, "\\$1");
+  const clean = (s, max) => String(s || "").replace(/\s+/g, " ").trim().slice(0, max);
+  const cssSelector = el => {
+    const tag = el.tagName.toLowerCase();
+    if (el.id) return "#" + esc(el.id);
+    for (const attr of ["data-testid", "name", "aria-label"]) {
+      const v = el.getAttribute(attr);
+      if (v) {
+        const cand = tag + "[" + attr + "=\"" + v.replace(/\\/g, "\\\\").replace(/"/g, "\\\"") + "\"]";
+        if (document.querySelectorAll(cand).length === 1) return cand;
+      }
+    }
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; cur && cur.nodeType === 1 && depth < 5; depth++) {
+      const t = cur.tagName.toLowerCase();
+      if (cur.id) { parts.unshift("#" + esc(cur.id)); break; }
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) { if (sib.tagName === cur.tagName) idx++; sib = sib.previousElementSibling; }
+      parts.unshift(t + ":nth-of-type(" + idx + ")");
+      if (t === "body") break;
+      cur = cur.parentElement;
+    }
+    return parts.join(" > ");
+  };
+  const visible = el => {
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const nodes = document.querySelectorAll("a[href], button, input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='checkbox'], [role='radio'], [role='tab'], [contenteditable='true']");
+  const elements = [];
+  for (const el of nodes) {
+    if (elements.length >= 60) break;
+    if (!visible(el)) continue;
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute("role") || "";
+    const label = clean(el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.value || el.getAttribute("title") || "", 120);
+    const entry = { tag, role, text: label, selector: cssSelector(el) };
+    if (tag === "a" && el.href) entry.href = el.href;
+    if ((tag === "input" || tag === "button") && el.type) entry.type = el.type;
+    elements.push(entry);
+  }
+  const text = clean(document.body ? document.body.innerText : "", 8000);
+  return { url: location.href, title: document.title || "", text, elements };
+})()"##
+
+/// Evaluates a read-only DOM snapshot script in `target` and returns JSON containing
+/// `{ url, title, text, elements }` (page text truncated to ~8000 chars and up to 60
+/// visible interactive elements with tag, role, text, selector, and href/type).
+pub fn snapshot_tab(
+    port: u16,
+    target: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    eval_js(port, target, SNAPSHOT_JS, false)?
+}
+
+/// Finds an element in `target` by CSS `selector`, scrolls it into view, focuses and
+/// clicks it, returning JSON `{"clicked":true,"tag":...,"text":...}` or failing if not found.
+pub fn click_selector(
+    port: u16,
+    target: str,
+    selector: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tab = resolve_tab(port, target)?
+    let conn = CdpConn.connect(port)?
+    let sid = try {
+        attach_tab(mut conn, tab.id, true)?
+    } catch {
+        err => {
+            conn.close()
+            fail err
+        },
+    }
+    let expr = std.bytes.Bytes.with_capacity(384 + selector.len())
+    expr.push_str("(() => { const sel = ")
+    std.json.push_str(mut expr, selector)
+    expr.push_str(r##"; const el = document.querySelector(sel); if (!el) throw new Error("Element not found: " + sel); el.scrollIntoView({ block: "center", inline: "center" }); if (typeof el.focus === "function") el.focus(); el.click(); const text = String(el.innerText || el.textContent || el.getAttribute("aria-label") || el.value || "").replace(/\s+/g, " ").trim().slice(0, 120); return { clicked: true, tag: el.tagName.toLowerCase(), text }; })()"##)
+    let out = try {
+        eval_js_on_session(mut conn, sid, finish_json(move expr), false)?
+    } catch {
+        err => {
+            detach_tab(mut conn, sid)
+            conn.close()
+            fail err
+        },
+    }
+    detach_tab(mut conn, sid)
+    conn.close()
+    out
+}
+
+/// Focuses an element in `target` matching CSS `selector`, sets its value via the native
+/// `HTMLInputElement`/`HTMLTextAreaElement` setter (or `contenteditable` text), and dispatches
+/// bubbling `input` and `change` events so React, Vue, and native inputs update cleanly.
+pub fn type_selector(
+    port: u16,
+    target: str,
+    selector: str,
+    text: str,
+    clear_first: bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tab = resolve_tab(port, target)?
+    let conn = CdpConn.connect(port)?
+    let sid = try {
+        attach_tab(mut conn, tab.id, true)?
+    } catch {
+        err => {
+            conn.close()
+            fail err
+        },
+    }
+    let expr = std.bytes.Bytes.with_capacity(768 + selector.len() + text.len())
+    expr.push_str("(() => { const sel = ")
+    std.json.push_str(mut expr, selector)
+    expr.push_str("; const txt = ")
+    std.json.push_str(mut expr, text)
+    expr.push_str("; const clear = ")
+    expr.push_str(if clear_first { "true" } else { "false" })
+    expr.push_str(r##"; const el = document.querySelector(sel); if (!el) throw new Error("Element not found: " + sel); el.scrollIntoView({ block: "center", inline: "center" }); if (typeof el.focus === "function") el.focus(); const tag = el.tagName.toLowerCase(); if (tag === "input" || tag === "textarea") { const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, "value"); const next = clear ? txt : String(el.value || "") + txt; if (desc && desc.set) { desc.set.call(el, next); } else { el.value = next; } el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return { typed: true, tag, length: next.length }; } if (el.isContentEditable) { const next = clear ? txt : String(el.textContent || "") + txt; el.textContent = next; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return { typed: true, tag, length: next.length }; } throw new Error("Element is not editable: " + tag); })()"##)
+    let out = try {
+        eval_js_on_session(mut conn, sid, finish_json(move expr), false)?
+    } catch {
+        err => {
+            detach_tab(mut conn, sid)
+            conn.close()
+            fail err
+        },
+    }
+    detach_tab(mut conn, sid)
+    conn.close()
+    out
+}

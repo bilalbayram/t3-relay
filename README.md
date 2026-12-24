@@ -1,8 +1,8 @@
 # t3-relay
 
-Standalone Chrome / Helium CDP browser relay written in **Blood** (`github.com/anomalyco/blood`) with a companion MV3 extension.
+Standalone Chrome / Helium CDP browser relay, native browser CLI, and stdio MCP server written in **Blood** (`github.com/anomalyco/blood`) with a companion MV3 extension.
 
-Brings back the explicit, rock-solid port+token CLI workflow (`t3-relay -p 9224 --token ...`) with zero Node/Bun runtime dependencies, compiling to an ~880 KB native binary.
+Zero Node/Bun/Puppeteer runtime dependencies — compiles to a single ~1 MB native binary.
 
 ## Quick Start
 
@@ -13,52 +13,92 @@ make install
 # 2. Load the extension in Chrome or Helium:
 #    Open chrome://extensions -> Developer mode -> "Load unpacked" -> ~/.t3-relay/extension
 
-# 3. Start the relay (defaults to 127.0.0.1:9224)
-t3-relay -p 9224
+# 3. Start the relay in the background (or run `t3-relay -p 9224` in the foreground):
+t3-relay start -p 9224
 # Or require a shared secret (mirror the token in the extension's Options page):
-t3-relay -p 9224 --token your-secret-token
+t3-relay start -p 9224 --token your-secret-token
+
+# 4. Optional (macOS): keep t3-relay running automatically on login via launchd
+t3-relay service install -p 9224 --token your-secret-token
 ```
 
-Once the extension badge turns **`on`**, any CDP client (Puppeteer, Playwright, T3 Code, etc.) can connect to `http://127.0.0.1:9224` (`ws://127.0.0.1:9224/cdp`).
+Once the extension badge turns **`on`**, any CDP client (`ws://127.0.0.1:9224/cdp`), native `t3-relay` CLI command, or MCP-enabled coding agent (`t3-relay mcp`) can inspect and drive your logged-in tabs.
 
 ## CLI Usage
 
+### Server & Lifecycle
+
 ```text
 t3-relay [serve] [-p PORT] [--token SECRET] [--no-group] [--group-title TITLE] [--group-color COLOR] [-v|--verbose]
-t3-relay install [--dir PATH]
+t3-relay start [-p PORT] [--token SECRET] [--no-group] [-v|--verbose]
+t3-relay stop [-p PORT]
 t3-relay status [-p PORT] [--json]
 t3-relay tabs [-p PORT] [--json]
-t3-relay stop [-p PORT]
+t3-relay install [--dir PATH]
+t3-relay service <install|uninstall|status> [-p PORT] [--token SECRET] [--no-group]
 ```
 
-| Command | Description |
-|---|---|
-| `t3-relay` / `t3-relay serve` | Listen on `127.0.0.1:<port>` (default `9224`). Adopts an already-running relay on the same port instead of failing on `EADDRINUSE`. |
-| `t3-relay install [--dir PATH]` | Write the bundled MV3 extension files (`manifest.json`, `background.js`, `options.html`, `options.js`) to `~/.t3-relay/extension` or `PATH`. |
-| `t3-relay status [-p PORT] [--json]` | Probe `/json/version` and `/health` and report connection status, browser version, eligible tab count, and CDP URL. |
-| `t3-relay tabs [-p PORT] [--json]` | List eligible open browser tabs exposed by `/json/list`. |
-| `t3-relay stop [-p PORT]` | Verify the loopback relay is running on `PORT`, signal its recorded PID (`~/.t3-relay/relay-<port>.pid`) with `SIGTERM`, and wait for clean shutdown. |
+### Direct Browser & MCP Commands (Zero Node/Puppeteer)
+
+```text
+t3-relay open <url> [-p PORT] [--json]
+t3-relay close <target> [-p PORT]
+t3-relay activate <target> [-p PORT]
+t3-relay navigate <target> <url> [-p PORT]
+t3-relay eval <target> <js> [-p PORT] [--await]
+t3-relay screenshot <target> [-o PATH] [--jpeg] [--full-page] [-p PORT]
+t3-relay snapshot <target> [-p PORT]
+t3-relay click <target> <selector> [-p PORT]
+t3-relay type <target> <selector> <text> [--append] [-p PORT]
+t3-relay mcp [-p PORT]
+```
+
+`<target>` accepts `PAGE<id>`, a bare numeric tab id, `"active"`, or a case-insensitive URL/title substring (preferring non-discarded tabs).
 
 Environment fallbacks: `T3_RELAY_PORT`, `T3_RELAY_TOKEN` (explicit CLI flags take precedence).
 
+### MCP Configuration Example
+
+Register `t3-relay mcp` as a stdio MCP server in any coding agent (T3 Code, Claude, Codex, Cursor, etc.):
+
+```json
+{
+  "command": "t3-relay",
+  "args": ["mcp", "-p", "9224"]
+}
+```
+
+Exposed MCP tools: `relay_status`, `list_tabs`, `open_tab`, `close_tab`, `activate_tab`, `navigate`, `eval_js`, `snapshot`, `screenshot`, `click`, `type_text`.
+
+## Discarded / Sleeping Tabs
+
+Chromium Memory Saver discards inactive tabs (`tab.discarded === true`). To avoid reloading dozens of sleeping tabs at once:
+
+- Passive discovery (`hello`, `/json/list`, `Target.getTargets`, `t3-relay tabs`) and bulk `Target.setAutoAttach` **never** wake discarded tabs.
+- Discarded tabs are reported with `discarded: true` (and `[discarded]` in `t3-relay tabs`).
+- Only an explicit single-tab attach (`Target.attachToTarget` or a single-tab CLI/MCP command) sends `wake: true`, waking solely that target tab before attaching `chrome.debugger`.
+- A skipped discarded tab is never permanently banned.
+
 ## Architecture
 
-Zero external dependencies — built directly on Blood's standard library (`std.sys.Net`, `std.sys.Poll`, `std.sys.Signals`, `std.sys.Clock`, `std.crypto`, `std.json`, `std.sys.Fs`):
+Zero external dependencies — built purely on Blood `std`:
 
-- `src/protocol.blood` — Extension <-> relay and CDP JSON wire codecs with raw JSON passthrough (`std.json.Cursor`) so large screenshots avoid AST allocation.
-- `src/ws.blood` — HTTP/1.1 head parser, percent-decoding query parser, constant-time token verification (`std.crypto.ct_eq`), and RFC 6455 server framing (up to 256 MiB payloads, fragmentation, control frames, strict client masking).
-- `src/bridge.blood` — Pure synchronous multiplexing CDP bridge (`RelayBridge`): emulates the browser target and `Target.*` tab -> page hierarchy, routes OOPIF/worker child sessions verbatim, refuses `Browser.close`, enforces 20s RPC timeouts, and serializes per-window tab grouping (`T3.claimTarget` / `OMP.claimTarget` / `Target.createTarget`).
-- `src/server.blood` — Single-threaded non-blocking `std.sys.Poll` (kqueue/epoll) server, 30s WebSocket keepalive pings, `SIGPIPE` immunity, `SIGINT`/`SIGTERM` teardown, PID file management, and loopback HTTP probe client.
+- `src/protocol.blood` — Extension <-> relay and CDP JSON wire codecs with raw JSON passthrough (`std.json.Cursor`).
+- `src/ws.blood` — HTTP/1.1 head parser, percent-decoding query parser, constant-time token verification (`std.crypto.ct_eq`), and RFC 6455 server framing (up to 256 MiB payloads).
+- `src/bridge.blood` — Pure synchronous multiplexing CDP bridge (`RelayBridge`), tab -> page auto-attach hierarchy, OOPIF child session routing, discarded-tab discipline, 20s RPC timeouts, and serialized per-window tab grouping.
+- `src/server.blood` — Non-blocking `std.sys.Poll` loopback server, 30s keepalive pings, `SIGPIPE` immunity, `SIGINT`/`SIGTERM` teardown, PID file tracking, and loopback probe client.
+- `src/cdp_client.blood` — Native RFC 6455 WebSocket CDP client and high-level browser actions (`eval`, `screenshot`, `snapshot`, `navigate`, `click`, `type`, `open`, `close`, `activate`).
+- `src/mcp.blood` — Native newline-delimited JSON-RPC 2.0 stdio MCP server exposing 11 browser tools.
+- `src/daemon.blood` — Detached background daemon launcher (`t3-relay start`) and macOS `launchd` user agent installer (`t3-relay service`).
 - `src/assets.blood` — Embedded MV3 extension assets synced from `extension/` via `scripts/sync-assets.py`.
-- `extension/` — Plain-JS MV3 extension for Chrome and Helium with live connection status pill and reconnect control in Options.
+- `extension/` — Plain-JS MV3 extension for Chrome and Helium with live connection status pill, reconnect button, and on-demand single-tab wake.
 
 ## Security Model
 
 - Binds strictly to loopback (`127.0.0.1`).
-- `/cdp` rejects **any** `Origin` header (`403`) so web pages cannot drive the relay.
-- `/ext` rejects non-`chrome-extension://` `Origin` headers (`403`) and verifies `?token=` in constant time (`std.crypto.ct_eq`, `401` on mismatch) when `--token` is configured.
-- Secret tokens are never written to stdout, stderr, or verbose logs.
-- `chrome://`, `devtools://`, `edge://`, `view-source:`, `chrome-extension://`, `chrome-untrusted://`, and `chrome-search:` tabs are never exposed or attached.
+- `/cdp` rejects **any** `Origin` header (`403`); `/ext` rejects non-`chrome-extension://` `Origin` headers (`403`) and verifies `?token=` via `std.crypto.ct_eq` (`401`).
+- `t3-relay start` passes tokens strictly via child environment (`T3_RELAY_TOKEN`), never argv or shell strings; `launchd` plists are `chmod 600`.
+- Secret tokens are never written to stdout, stderr, or log files.
 
 ## Development & Verification
 
@@ -66,6 +106,6 @@ Zero external dependencies — built directly on Blood's standard library (`std.
 make sync-assets   # Regenerate src/assets.blood after editing extension/
 make check         # blood check
 make lint          # blood lint
-make test          # blood test (28 unit/parity/asset-sync tests)
-make smoke         # Release build + live TCP/HTTP/WS/2MiB screenshot E2E suite
+make test          # blood test (52 unit/parity/asset-sync tests)
+make smoke         # Release build + 14-stage live E2E suite (daemon, 2 MiB shot, discarded tabs, CLI, MCP)
 ```

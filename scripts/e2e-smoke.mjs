@@ -4,11 +4,16 @@
  *
  * Exercises:
  *   - `t3-relay install --dir ...`
+ *   - `t3-relay start -p PORT --token TOKEN` (detached daemon + log + PID + token via env)
  *   - Loopback HTTP endpoints (`/json/version`, `/json/list`, `/health`)
  *   - Security checks (constant-time `?token=` auth, `Origin` enforcement, no secret logging)
+ *   - Discarded-tab safety (bulk `Target.setAutoAttach` NEVER wakes sleeping tabs; explicit
+ *     single-tab attach sends `wake: true` for ONLY that tab)
  *   - Multi-client CDP multiplexing (supervisor + worker double-connection + tab->page auto-attach)
  *   - 2 MiB base64 screenshot transfer over both WebSocket legs (64-bit RFC 6455 framing)
  *   - Real OOPIF child session routing
+ *   - Native Blood CLI browser commands (`eval`, `screenshot -o`, `snapshot`, `open`, `close`)
+ *   - Live native stdio MCP server (`t3-relay mcp`: `initialize`, `tools/list`, `tools/call`)
  *   - Abrupt TCP disconnect resilience (SIGPIPE immunity)
  *   - Duplicate-bind adoption (`EADDRINUSE` -> adopt live relay)
  *   - `t3-relay status [--json]`, `t3-relay tabs [--json]`, and `t3-relay stop`
@@ -23,6 +28,23 @@ import path from "node:path";
 const BIN = path.resolve(process.argv[2] ?? "build/t3-relay");
 const PORT = 19225;
 const TOKEN = "e2e-secret-token+with/special chars";
+
+function runBin(args, opts = {}) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(BIN, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.on("data", d => (stdout += d.toString()));
+		child.stderr.on("data", d => (stderr += d.toString()));
+		child.on("error", reject);
+		child.on("close", code => {
+			if (code !== 0) reject(new Error(`${BIN} ${args.join(" ")} exited ${code}: ${stderr || stdout}`));
+			else resolve(stdout);
+		});
+		if (opts.input !== undefined) child.stdin.write(opts.input);
+		child.stdin.end();
+	});
+}
 
 function assert(cond, msg) {
 	if (!cond) throw new Error(`ASSERTION FAILED: ${msg}`);
@@ -57,9 +79,7 @@ async function waitFor(predicate, label, timeoutMs = 4000) {
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "t3-relay-e2e-"));
 const env = { ...process.env, HOME: tmpHome };
 
-let srv = null;
-let stdout = "";
-let stderr = "";
+let startedDaemon = false;
 
 try {
 	console.log(`==> Testing binary: ${BIN}`);
@@ -73,25 +93,18 @@ try {
 	}
 	console.log("  [ok] install");
 
-	// 2. Start `t3-relay -p PORT --token TOKEN -v`
-	srv = spawn(BIN, ["-p", String(PORT), "--token", TOKEN, "-v"], {
+	// 2. Start detached background daemon via `t3-relay start`
+	const startOut = execFileSync(BIN, ["start", "-p", String(PORT), "--token", TOKEN, "-v"], {
 		env,
-		stdio: ["ignore", "pipe", "pipe"],
+		encoding: "utf8",
 	});
-	srv.stdout.on("data", d => (stdout += d.toString()));
-	srv.stderr.on("data", d => (stderr += d.toString()));
-
-	await waitFor(async () => {
-		try {
-			const r = await httpGet(PORT, "/health");
-			return r.status === 200;
-		} catch {
-			return false;
-		}
-	}, "relay startup");
-
+	startedDaemon = true;
+	assert(startOut.includes(`http://127.0.0.1:${PORT}`), `unexpected start output: ${startOut}`);
 	const pidFile = path.join(tmpHome, ".t3-relay", `relay-${PORT}.pid`);
-	assert(fs.existsSync(pidFile), "PID file should exist while running");
+	const logFile = path.join(tmpHome, ".t3-relay", `relay-${PORT}.log`);
+	assert(fs.existsSync(pidFile), "PID file should exist after start");
+	assert(fs.existsSync(logFile), "log file should exist after start");
+	console.log("  [ok] start (detached daemon + PID + log)");
 
 	// 3. Pre-extension readiness & security gates
 	const v0 = await httpGet(PORT, "/json/version");
@@ -116,7 +129,7 @@ try {
 	);
 	console.log("  [ok] security gates (401 token / 403 origin / 503 pre-ready)");
 
-	// 4. Connect simulated extension with URL-encoded special-char token
+	// 4. Connect simulated extension with 1 live tab (42) + 1 discarded tab (43)
 	const extWs = new WebSocket(`ws://127.0.0.1:${PORT}/ext?token=${encodeURIComponent(TOKEN)}`);
 	await new Promise((res, rej) => {
 		extWs.onopen = res;
@@ -125,7 +138,9 @@ try {
 
 	const BIG_SCREENSHOT_LEN = 2 * 1024 * 1024; // 2 MiB base64 payload
 	const bigPayload = "A".repeat(BIG_SCREENSHOT_LEN);
+	const smallPngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 	const extRpcs = [];
+	let useBigShot = true;
 
 	extWs.onmessage = ev => {
 		const msg = JSON.parse(ev.data);
@@ -135,8 +150,37 @@ try {
 			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: {} }));
 		} else if (msg.op === "group") {
 			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { grouped: { "42": 700 } } }));
+		} else if (msg.op === "createTab") {
+			extWs.send(
+				JSON.stringify({
+					t: "rpcResult",
+					id: msg.id,
+					ok: true,
+					result: {
+						tab: {
+							tabId: 99,
+							url: msg.url,
+							title: "New Tab",
+							active: true,
+							windowId: 1,
+							pinned: false,
+							groupId: -1,
+							discarded: false,
+						},
+					},
+				}),
+			);
 		} else if (msg.op === "send" && msg.method === "Page.captureScreenshot") {
-			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { data: bigPayload } }));
+			const data = useBigShot ? bigPayload : smallPngB64;
+			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { data } }));
+		} else if (msg.op === "send" && msg.method === "Runtime.evaluate") {
+			const expr = String(msg.params?.expression ?? "");
+			const value = expr.includes("elements")
+				? { url: "https://example.com/", title: "Example Domain", text: "Hello world", elements: [] }
+				: expr.includes("document.title")
+					? `title-of-${msg.tabId}`
+					: { expr, tabId: msg.tabId, sessionId: msg.sessionId ?? null };
+			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { type: typeof value, value } } }));
 		} else if (msg.op === "send") {
 			extWs.send(
 				JSON.stringify({
@@ -157,9 +201,9 @@ try {
 			userAgent: "Mozilla/5.0 Helium/1.0 Chrome/136.0.0.0",
 			browserVersion: "Chrome/136.0.0.0",
 			tabs: [
-				{ tabId: 1, url: "chrome://extensions", title: "Extensions", active: false, windowId: 1, pinned: false, groupId: -1 },
-				{ tabId: 42, url: "https://example.com/", title: "Example Domain", active: true, windowId: 1, pinned: false, groupId: -1 },
-				{ tabId: 43, url: "https://t3.codes/", title: "T3 Code", active: false, windowId: 1, pinned: false, groupId: -1 },
+				{ tabId: 1, url: "chrome://extensions", title: "Extensions", active: false, windowId: 1, pinned: false, groupId: -1, discarded: false },
+				{ tabId: 42, url: "https://example.com/", title: "Example Domain", active: true, windowId: 1, pinned: false, groupId: -1, discarded: false },
+				{ tabId: 43, url: "https://t3.codes/", title: "T3 Code", active: false, windowId: 1, pinned: false, groupId: -1, discarded: true },
 			],
 			attachedTabIds: [],
 		}),
@@ -167,16 +211,19 @@ try {
 
 	await waitFor(async () => (await httpGet(PORT, "/json/version")).status === 200, "/json/version 200");
 
-	// 5. CLI `status --json` and `tabs [--json]`
+	// 5. CLI `status --json` and `tabs [--json]` (verifying discarded count & badge)
 	const statusJson = JSON.parse(execFileSync(BIN, ["status", "-p", String(PORT), "--json"], { env, encoding: "utf8" }));
-	assert(statusJson.running === true && statusJson.ready === true && statusJson.tabs === 2, `bad status json: ${JSON.stringify(statusJson)}`);
+	assert(
+		statusJson.running === true && statusJson.ready === true && statusJson.tabs === 2 && statusJson.discarded === 1,
+		`bad status json: ${JSON.stringify(statusJson)}`,
+	);
 	const tabsJson = JSON.parse(execFileSync(BIN, ["tabs", "-p", String(PORT), "--json"], { env, encoding: "utf8" }));
 	assert(tabsJson.length === 2, `expected 2 eligible tabs, got ${tabsJson.length}`);
 	const tabsText = execFileSync(BIN, ["tabs", "-p", String(PORT)], { env, encoding: "utf8" });
-	assert(tabsText.includes("PAGE42") && tabsText.includes("Example Domain"), `unexpected tabs output: ${tabsText}`);
-	console.log("  [ok] status & tabs CLI");
+	assert(tabsText.includes("PAGE42 [active]") && tabsText.includes("PAGE43 [discarded]"), `unexpected tabs output: ${tabsText}`);
+	console.log("  [ok] status & tabs CLI (with [active] / [discarded] state)");
 
-	// 6. Supervisor + Worker double-connection multiplexing (Puppeteer flow)
+	// 6. Supervisor + Worker multiplexing & discarded-tab safety on bulk setAutoAttach
 	const supWs = new WebSocket(`ws://127.0.0.1:${PORT}/cdp`);
 	const wrkWs = new WebSocket(`ws://127.0.0.1:${PORT}/cdp`);
 	await Promise.all([
@@ -194,9 +241,11 @@ try {
 		() => supMsgs.find(m => m.method === "Target.attachedToTarget" && m.params?.targetInfo?.targetId === "TAB42"),
 		"supervisor TAB42 attach",
 	);
-	const tabSession = tab42Attached.params.sessionId;
-	assert(tabSession.startsWith("ST42."), `expected ST42.* session, got ${tabSession}`);
+	await waitFor(() => supMsgs.find(m => m.id === 2), "setAutoAttach reply");
+	// CRITICAL: Discarded tab 43 must NEVER be attached/woken during bulk setAutoAttach!
+	assert(!extRpcs.some(r => r.op === "attach" && r.tabId === 43), "bulk setAutoAttach MUST NOT wake discarded tab 43");
 
+	const tabSession = tab42Attached.params.sessionId;
 	supWs.send(JSON.stringify({ id: 3, sessionId: tabSession, method: "Target.setAutoAttach", params: { autoAttach: true, flatten: true } }));
 	const page42Attached = await waitFor(
 		() => supMsgs.find(m => m.method === "Target.attachedToTarget" && m.params?.targetInfo?.targetId === "PAGE42"),
@@ -204,17 +253,15 @@ try {
 	);
 	assert(page42Attached.params.sessionId.startsWith("SP42."), "expected SP42.* page session");
 
-	// Worker attaches to already-attached PAGE42 — must NOT send a duplicate attach RPC!
 	const attachCountBefore = extRpcs.filter(r => r.op === "attach").length;
 	wrkWs.send(JSON.stringify({ id: 10, method: "Target.attachToTarget", params: { targetId: "PAGE42", flatten: true } }));
 	const wrkAttach = await waitFor(() => wrkMsgs.find(m => m.id === 10), "worker attach reply");
 	const wrkPageSession = wrkAttach.result.sessionId;
 	assert(extRpcs.filter(r => r.op === "attach").length === attachCountBefore, "worker must reuse existing debugger attachment");
 
-	// Claim tab -> group RPC
 	wrkWs.send(JSON.stringify({ id: 11, sessionId: wrkPageSession, method: "T3.claimTarget" }));
 	await waitFor(() => extRpcs.find(r => r.op === "group"), "group RPC");
-	console.log("  [ok] supervisor + worker CDP multiplexing & tab grouping");
+	console.log("  [ok] supervisor + worker CDP multiplexing & discarded-tab bulk safety");
 
 	// 7. 2 MiB base64 screenshot payload round-trip over both WS legs!
 	wrkWs.send(JSON.stringify({ id: 12, sessionId: wrkPageSession, method: "Page.captureScreenshot" }));
@@ -222,7 +269,7 @@ try {
 	assert(shotReply.result.data.length === BIG_SCREENSHOT_LEN, `expected ${BIG_SCREENSHOT_LEN} bytes, got ${shotReply.result.data.length}`);
 	console.log("  [ok] 2 MiB screenshot transfer (64-bit RFC 6455 framing)");
 
-	// 8. Real OOPIF child session event + command routing
+	// 8. Real OOPIF child session routing
 	extWs.send(
 		JSON.stringify({
 			t: "cdpEvent",
@@ -234,14 +281,57 @@ try {
 	await waitFor(() => wrkMsgs.find(m => m.method === "Target.attachedToTarget" && m.params?.sessionId === "OOPIF_77"), "OOPIF attach event");
 	wrkWs.send(JSON.stringify({ id: 13, sessionId: "OOPIF_77", method: "Runtime.evaluate", params: { expression: "2+2" } }));
 	const oopifReply = await waitFor(() => wrkMsgs.find(m => m.id === 13), "OOPIF command reply");
-	assert(oopifReply.result.sessionId === "OOPIF_77", "OOPIF sessionId should pass through verbatim");
+	assert(oopifReply.result.result.value.sessionId === "OOPIF_77", "OOPIF sessionId should pass through verbatim");
 	console.log("  [ok] OOPIF child session routing");
 
-	// 9. Abrupt raw TCP disconnect (SIGPIPE immunity)
+	// 9. Native Blood CLI browser commands (including explicit wake of discarded tab 43!)
+	useBigShot = false;
+	const evalLive = (await runBin(["eval", "42", "document.title", "-p", String(PORT)])).trim();
+	assert(evalLive === '"title-of-42"', `unexpected eval output: ${evalLive}`);
+
+	const evalSleep = (await runBin(["eval", "43", "document.title", "-p", String(PORT)])).trim();
+	assert(evalSleep === '"title-of-43"', `unexpected eval on sleeping tab: ${evalSleep}`);
+	const wakeRpc = extRpcs.find(r => r.op === "attach" && r.tabId === 43);
+	assert(wakeRpc && wakeRpc.wake === true, "explicit single-tab eval must send wake:true for discarded tab 43");
+
+	const shotPath = path.join(tmpHome, "out.png");
+	const shotOut = await runBin(["screenshot", "42", "-o", shotPath, "-p", String(PORT)]);
+	assert(shotOut.includes("Saved") && fs.existsSync(shotPath), "screenshot file must be written");
+	const pngBytes = fs.readFileSync(shotPath);
+	assert(pngBytes[0] === 0x89 && pngBytes[1] === 0x50 && pngBytes[2] === 0x4e && pngBytes[3] === 0x47, "decoded output must have PNG magic bytes");
+
+	const snapOut = JSON.parse(await runBin(["snapshot", "example.com", "-p", String(PORT)]));
+	assert(snapOut.title === "Example Domain", `unexpected snapshot: ${JSON.stringify(snapOut)}`);
+
+	const openJson = JSON.parse(await runBin(["open", "https://example.org", "--json", "-p", String(PORT)]));
+	assert(openJson.targetId === "PAGE99", `unexpected open output: ${JSON.stringify(openJson)}`);
+	await runBin(["close", "99", "-p", String(PORT)]);
+	console.log("  [ok] native CLI verbs (eval, explicit wake, screenshot PNG decode, snapshot, open, close)");
+
+	// 10. Live native stdio MCP server (`t3-relay mcp -p PORT`)
+	const mcpInput = [
+		JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+		JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+		JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+		JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "relay_status", arguments: {} } }),
+		JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "eval_js", arguments: { target: "42", expression: "document.title" } } }),
+		JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "screenshot", arguments: { target: "42" } } }),
+	].join("\n") + "\n";
+	const mcpStdout = await runBin(["mcp", "-p", String(PORT)], { input: mcpInput });
+	const mcpLines = mcpStdout.trim().split("\n").map(l => JSON.parse(l));
+	assert(mcpLines.length === 5, `expected 5 JSON-RPC replies (notification silent), got ${mcpLines.length}`);
+	assert(mcpLines[0].result.serverInfo.name === "t3-relay", "bad MCP initialize");
+	assert(mcpLines[1].result.tools.length === 11, `expected 11 MCP tools, got ${mcpLines[1].result.tools.length}`);
+	assert(JSON.parse(mcpLines[2].result.content[0].text).ready === true, "bad MCP relay_status");
+	assert(mcpLines[3].result.content[0].text === '"title-of-42"', "bad MCP eval_js");
+	assert(mcpLines[4].result.content[0].type === "image" && mcpLines[4].result.content[0].mimeType === "image/png", "bad MCP inline screenshot");
+	console.log("  [ok] native stdio MCP server (initialize, tools/list, relay_status, eval_js, inline image screenshot)");
+
+	// 11. Abrupt raw TCP disconnect (SIGPIPE immunity)
 	await new Promise(resolve => {
 		const rawSock = net.connect(PORT, "127.0.0.1", () => {
 			rawSock.write("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-			rawSock.destroy(); // abrupt RST before reading response
+			rawSock.destroy();
 			resolve();
 		});
 		rawSock.on("error", () => resolve());
@@ -249,29 +339,32 @@ try {
 	assert((await httpGet(PORT, "/health")).status === 200, "relay must survive abrupt client TCP RST");
 	console.log("  [ok] SIGPIPE / abrupt disconnect resilience");
 
-	// 10. Duplicate bind adopts live relay cleanly
+	// 12. Duplicate bind / start adopts live relay cleanly
 	const adoptOut = execFileSync(BIN, ["-p", String(PORT)], { env, encoding: "utf8" });
 	assert(adoptOut.includes("already running"), `expected adoption message, got: ${adoptOut}`);
 	console.log("  [ok] EADDRINUSE adoption");
 
-	// 11. `t3-relay stop` gracefully stops the running relay
+	// 13. `t3-relay stop` gracefully stops the detached daemon & removes PID file
 	supWs.close();
 	wrkWs.close();
 	extWs.close();
 	const stopOut = execFileSync(BIN, ["stop", "-p", String(PORT)], { env, encoding: "utf8" });
 	assert(stopOut.includes("Stopped t3-relay"), `unexpected stop output: ${stopOut}`);
-	const exitCode = await new Promise(resolve => srv.on("exit", resolve));
-	assert(exitCode === 0, `expected clean exit 0 on stop, got ${exitCode}`);
+	startedDaemon = false;
 	assert(!fs.existsSync(pidFile), "PID file should be removed on clean stop");
-	srv = null;
 	console.log("  [ok] graceful stop + PID cleanup");
 
-	// 12. Secret hygiene check
-	assert(!stdout.includes(TOKEN) && !stderr.includes(TOKEN), "SECRET TOKEN LEAKED IN SERVER LOGS!");
+	// 14. Secret hygiene check (log file + CLI stdout must NEVER contain the token)
+	const logText = fs.readFileSync(logFile, "utf8");
+	assert(!logText.includes(TOKEN) && !startOut.includes(TOKEN), "SECRET TOKEN LEAKED IN LOGS OR OUTPUT!");
 	console.log("  [ok] zero secret leakage");
 
-	console.log("\nALL E2E SMOKE CHECKS PASSED!");
+	console.log("\nALL 14 E2E SMOKE CHECKS PASSED!");
 } finally {
-	if (srv) srv.kill("SIGKILL");
+	if (startedDaemon) {
+		try {
+			execFileSync(BIN, ["stop", "-p", String(PORT)], { env, stdio: "ignore" });
+		} catch {}
+	}
 	fs.rmSync(tmpHome, { recursive: true, force: true });
 }

@@ -16,6 +16,7 @@ pub struct TabSnapshot {
     pub window_id: i64,
     pub pinned: bool,
     pub group_id: i64,
+    pub discarded: bool = false,
 }
 
 /// Target descriptor emitted in `Target.*` CDP events and responses.
@@ -26,6 +27,8 @@ pub struct TargetInfo {
     pub url: str,
     pub attached: bool,
     pub can_access_opener: bool,
+    pub active: bool = false,
+    pub discarded: bool = false,
 }
 
 /// Appearance of the per-window Chrome/Helium tab group for claimed tabs.
@@ -95,7 +98,8 @@ pub fn parse_tab_snapshot(c: std.json.Cursor) -> TabSnapshot fails { std.json.Ba
     let window_id = c.i64_or("windowId", 0)?
     let pinned = c.bool_or("pinned", false)?
     let group_id = c.i64_or("groupId", -1)?
-    TabSnapshot { tab_id, url, title, active, window_id, pinned, group_id }
+    let discarded = c.bool_or("discarded", false)?
+    TabSnapshot { tab_id, url, title, active, window_id, pinned, group_id, discarded }
 }
 
 /// Copies a raw JSON value from `c` into an owned `str`.
@@ -311,6 +315,21 @@ priv fn push_target_info(mut out: std.bytes.Bytes, info: TargetInfo) {
 /// Encodes `{"t":"pong"}`.
 pub fn encode_pong() -> str {
     r#"{"t":"pong"}"#
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"attach","tabId":T,"wake"?:true}`.
+pub fn encode_rpc_attach(id: u64, tab_id: i64, wake: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "attach", true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    if wake {
+        push_kv_bool(mut out, "wake", true, true)
+    }
+    out.push_byte('}')
+    finish_json(move out)
 }
 
 /// Encodes `{"t":"rpc","id":N,"op":"attach"|"detach"|"removeTab"|"activateTab","tabId":T}`.
@@ -531,6 +550,8 @@ pub fn encode_target_list(entries: Vec<TargetInfo>) -> str {
         push_kv_str(mut out, "type", entries[i].target_type, true)
         push_kv_str(mut out, "title", entries[i].title, true)
         push_kv_str(mut out, "url", entries[i].url, true)
+        push_kv_bool(mut out, "active", entries[i].active, true)
+        push_kv_bool(mut out, "discarded", entries[i].discarded, true)
         out.push_byte('}')
     }
     out.push_byte(']')

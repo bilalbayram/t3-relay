@@ -1,0 +1,324 @@
+/// Unit tests for RFC 6455 WebSocket client framing, handshake verification,
+/// server frame decoding, and tab target resolution in `t3_relay.cdp_client`.
+namespace t3_relay.cdp_client_tests
+
+fn make_unmasked_frame(fin: bool, opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len + 10)
+    let b0: u8 = (if fin { 0x80 } else { 0 }) | (opcode & 0x0f)
+    out.push_byte(b0)
+    let len = payload.len
+    if len < 126 {
+        out.push_byte(len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(len)
+    }
+    if len > 0 {
+        out.push_bytes(payload)
+    }
+    out
+}
+
+fn sample_tabs() -> Vec<t3_relay.cdp_client.TabEntry> {
+    let tabs: Vec<t3_relay.cdp_client.TabEntry> = []
+    tabs.push(t3_relay.cdp_client.TabEntry {
+        id: "PAGE10",
+        title: "GitHub - Sleeping Repo",
+        url: "https://github.com/anomalyco/blood",
+        active: false,
+        discarded: true,
+    })
+    tabs.push(t3_relay.cdp_client.TabEntry {
+        id: "PAGE42",
+        title: "Example Domain",
+        url: "https://example.com/docs",
+        active: true,
+        discarded: false,
+    })
+    tabs.push(t3_relay.cdp_client.TabEntry {
+        id: "PAGE43",
+        title: "GitHub - Live Repo",
+        url: "https://github.com/t3/relay",
+        active: false,
+        discarded: false,
+    })
+    tabs
+}
+
+test "encode_client_frame round-trips small payload with WsDecoder.feed" {
+    let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+    let wire = std.bytes.Bytes.new()
+    let payload = r#"{"id":1,"method":"Target.getTargets"}"#
+    t3_relay.cdp_client.encode_client_frame(mut wire, t3_relay.ws.OP_TEXT, payload, mask)
+
+    let dec = t3_relay.ws.WsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (consumed, ok) = dec.feed(wire.view_of(), t3_relay.ws.MAX_PAYLOAD_BYTES, mut events)
+    assert ok
+    assert consumed == wire.len()
+    assert events.len() == 1
+    match events[0] {
+        .Text { text } => assert text == payload,
+        _ => assert false,
+    }
+}
+
+test "encode_client_frame round-trips 16-bit extended payload (> 125 bytes)" {
+    let body = std.bytes.Bytes.with_capacity(300)
+    for i in 0..300 {
+        body.push_byte('A' + (i % 26).to_u8())
+    }
+    let mask: [u8; 4] = [0x11, 0x22, 0x33, 0x44]
+    let wire = std.bytes.Bytes.new()
+    t3_relay.cdp_client.encode_client_frame(mut wire, t3_relay.ws.OP_TEXT, body.view_of(), mask)
+
+    let dec = t3_relay.ws.WsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (consumed, ok) = dec.feed(wire.view_of(), t3_relay.ws.MAX_PAYLOAD_BYTES, mut events)
+    assert ok
+    assert consumed == wire.len()
+    assert events.len() == 1
+    match events[0] {
+        .Text { text } => {
+            assert text.len() == 300
+            assert text.byte(0) == 'A'
+            assert text.byte(299) == 'A' + (299u64 % 26).to_u8()
+        },
+        _ => assert false,
+    }
+}
+
+test "encode_client_frame round-trips 64-bit extended payload (> 65535 bytes)" {
+    let size: u64 = 70_000
+    let body = std.bytes.Bytes.with_capacity(size)
+    for i in 0..size {
+        body.push_byte('a' + (i % 26).to_u8())
+    }
+    let mask: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+    let wire = std.bytes.Bytes.new()
+    t3_relay.cdp_client.encode_client_frame(mut wire, t3_relay.ws.OP_TEXT, body.view_of(), mask)
+
+    let dec = t3_relay.ws.WsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (consumed, ok) = dec.feed(wire.view_of(), t3_relay.ws.MAX_PAYLOAD_BYTES, mut events)
+    assert ok
+    assert consumed == wire.len()
+    assert events.len() == 1
+    match events[0] {
+        .Text { text } => {
+            assert text.len() == size
+            assert text.byte(0) == 'a'
+            assert text.byte(69_999) == 'a' + (69_999u64 % 26).to_u8()
+        },
+        _ => assert false,
+    }
+}
+
+test "decode_server_frames handles unmasked frames including 64-bit screenshot payload" {
+    let size: u64 = 70_000
+    let big = std.bytes.Bytes.with_capacity(size)
+    for i in 0..size {
+        big.push_byte('A' + (i % 26).to_u8())
+    }
+    let wire = std.bytes.Bytes.new()
+    t3_relay.ws.encode_text_frame(mut wire, r#"{"id":1,"result":{}}"#)
+    t3_relay.ws.encode_server_frame(mut wire, t3_relay.ws.OP_TEXT, big.view_of())
+    t3_relay.ws.encode_close_frame(mut wire, 1000)
+
+    let dec = t3_relay.cdp_client.ServerWsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (consumed, ok) = t3_relay.cdp_client.decode_server_frames(
+        wire.view_of(),
+        t3_relay.ws.MAX_PAYLOAD_BYTES,
+        mut dec,
+        mut events,
+    )
+    assert ok
+    assert consumed == wire.len()
+    assert events.len() == 3
+    match events[0] {
+        .Text { text } => assert text == r#"{"id":1,"result":{}}"#,
+        _ => assert false,
+    }
+    match events[1] {
+        .Text { text } => {
+            assert text.len() == size
+            assert text.byte(0) == 'A'
+            assert text.byte(69_999) == 'A' + (69_999u64 % 26).to_u8()
+        },
+        _ => assert false,
+    }
+    match events[2] {
+        .Close { code } => assert code == 1000,
+        _ => assert false,
+    }
+}
+
+test "decode_server_frames reassembles fragmented text with interleaved ping" {
+    let wire = std.bytes.Bytes.new()
+    let f1 = make_unmasked_frame(false, t3_relay.ws.OP_TEXT, "{\"id\":7,")
+    let ping = make_unmasked_frame(true, t3_relay.ws.OP_PING, "keepalive")
+    let f2 = make_unmasked_frame(true, t3_relay.ws.OP_CONT, "\"result\":{}}")
+    wire.push_bytes(f1)
+    wire.push_bytes(ping)
+    wire.push_bytes(f2)
+
+    let dec = t3_relay.cdp_client.ServerWsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (consumed, ok) = t3_relay.cdp_client.decode_server_frames(
+        wire.view_of(),
+        t3_relay.ws.MAX_PAYLOAD_BYTES,
+        mut dec,
+        mut events,
+    )
+    assert ok
+    assert consumed == wire.len()
+    assert events.len() == 2
+    assert events[0] is .Ping { .. }
+    match events[1] {
+        .Text { text } => assert text == r#"{"id":7,"result":{}}"#,
+        _ => assert false,
+    }
+}
+
+test "decode_server_frames rejects masked server frame per RFC 6455" {
+    let mask: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+    let wire = std.bytes.Bytes.new()
+    t3_relay.cdp_client.encode_client_frame(mut wire, t3_relay.ws.OP_TEXT, "illegal-mask", mask)
+
+    let dec = t3_relay.cdp_client.ServerWsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (_, ok) = t3_relay.cdp_client.decode_server_frames(
+        wire.view_of(),
+        t3_relay.ws.MAX_PAYLOAD_BYTES,
+        mut dec,
+        mut events,
+    )
+    assert !ok
+}
+
+test "verify_ws_handshake validates 101 + accept key and preserves pipelined frames" {
+    let expected = t3_relay.ws.accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    let raw = std.bytes.Bytes.new()
+    t3_relay.ws.write_ws_upgrade_response(mut raw, "dGhlIHNhbXBsZSBub25jZQ==")
+    let head_len = raw.len()
+    // Append a pipelined server text frame immediately after \r\n\r\n.
+    t3_relay.ws.encode_text_frame(mut raw, r#"{"method":"Target.targetCreated"}"#)
+
+    let consumed_opt = t3_relay.cdp_client.verify_ws_handshake(raw.view_of(), expected)
+    assert consumed_opt is .Some(n) && n == head_len
+
+    // Ensure the pipelined frame survives intact after consuming the HTTP upgrade head.
+    raw.consume(head_len)
+    let dec = t3_relay.cdp_client.ServerWsDecoder.new()
+    let events: Vec<t3_relay.ws.WsEvent> = []
+    let (frame_consumed, ok) = t3_relay.cdp_client.decode_server_frames(
+        raw.view_of(),
+        t3_relay.ws.MAX_PAYLOAD_BYTES,
+        mut dec,
+        mut events,
+    )
+    assert ok
+    assert frame_consumed == raw.len()
+    assert events.len() == 1
+    match events[0] {
+        .Text { text } => assert text == r#"{"method":"Target.targetCreated"}"#,
+        _ => assert false,
+    }
+}
+
+test "verify_ws_handshake rejects wrong accept key, non-101 status, and incomplete head" {
+    let expected = t3_relay.ws.accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+
+    let bad_key = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrongkey=\r\n\r\n"
+    assert t3_relay.cdp_client.verify_ws_handshake(bad_key, expected).is_none()
+
+    let non_101 = "HTTP/1.1 403 Forbidden\r\nSec-WebSocket-Accept: $expected\r\n\r\n"
+    assert t3_relay.cdp_client.verify_ws_handshake(non_101, expected).is_none()
+
+    let missing_accept = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"
+    assert t3_relay.cdp_client.verify_ws_handshake(missing_accept, expected).is_none()
+
+    let incomplete = "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: $expected\r\n"
+    assert t3_relay.cdp_client.verify_ws_handshake(incomplete, expected).is_none()
+}
+
+test "resolve_tab_in matches exact id, bare digits, active preference, and case-insensitive substring" {
+    let tabs = sample_tabs()
+
+    // Exact target id
+    let exact = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "PAGE42")?
+    assert exact.id == "PAGE42"
+
+    // Bare numeric digits -> PAGE42
+    let bare = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "42")?
+    assert bare.id == "PAGE42"
+
+    // "active" and "" prefer active && !discarded
+    let act = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "active")?
+    assert act.id == "PAGE42"
+    let empty_spec = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "")?
+    assert empty_spec.id == "PAGE42"
+
+    // Case-insensitive title/URL substring prefers non-discarded PAGE43 over discarded PAGE10
+    let sub_url = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "GITHUB.COM")?
+    assert sub_url.id == "PAGE43"
+    let sub_title = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "example domain")?
+    assert sub_title.id == "PAGE42"
+    // Discarded-only match still resolves when no live match exists
+    let sub_discarded = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "sleeping repo")?
+    assert sub_discarded.id == "PAGE10"
+}
+
+test "resolve_tab_in active falls back to first non-discarded when active tab is discarded" {
+    let tabs: Vec<t3_relay.cdp_client.TabEntry> = []
+    tabs.push(t3_relay.cdp_client.TabEntry {
+        id: "PAGE1",
+        title: "Sleeping Active",
+        url: "https://one.example/",
+        active: true,
+        discarded: true,
+    })
+    tabs.push(t3_relay.cdp_client.TabEntry {
+        id: "PAGE2",
+        title: "Live Tab",
+        url: "https://two.example/",
+        active: false,
+        discarded: false,
+    })
+
+    let chosen = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "active")?
+    assert chosen.id == "PAGE2"
+}
+
+test "resolve_tab_in returns ClientError on missing tab or empty tab list" {
+    let tabs = sample_tabs()
+
+    let missing_sub: bool = try {
+        let _ = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "nonexistent.invalid")?
+        false
+    } catch {
+        t3_relay.cdp_client.ClientError { .. } => true,
+    }
+    assert missing_sub
+
+    let missing_num: bool = try {
+        let _ = t3_relay.cdp_client.resolve_tab_in(tabs.view_of(), "999")?
+        false
+    } catch {
+        t3_relay.cdp_client.ClientError { .. } => true,
+    }
+    assert missing_num
+
+    let empty_tabs: Vec<t3_relay.cdp_client.TabEntry> = []
+    let empty_err: bool = try {
+        let _ = t3_relay.cdp_client.resolve_tab_in(empty_tabs.view_of(), "active")?
+        false
+    } catch {
+        t3_relay.cdp_client.ClientError { .. } => true,
+    }
+    assert empty_err
+}

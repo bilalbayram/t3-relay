@@ -1,17 +1,38 @@
 /// CLI entry point for `t3-relay`.
 ///
-/// Supports the classic explicit port+token ergonomics:
-///   t3-relay -p 9224 --token <secret>
-///   t3-relay serve -p 9224 --token <secret> [--no-group] [-v|--verbose]
-///   t3-relay install [--dir <path>]
-///   t3-relay status [-p 9224] [--json]
-///   t3-relay tabs [-p 9224] [--json]
-///   t3-relay stop [-p 9224]
+/// Server & lifecycle commands:
+///   t3-relay [serve] [-p PORT] [--token SECRET] [--no-group] [-v|--verbose]
+///   t3-relay start [-p PORT] [--token SECRET] [--no-group] [-v|--verbose]
+///   t3-relay stop [-p PORT]
+///   t3-relay status [-p PORT] [--json]
+///   t3-relay tabs [-p PORT] [--json]
+///   t3-relay install [--dir PATH]
+///   t3-relay service install|uninstall|status [-p PORT] [--token SECRET] [--no-group]
+///
+/// Direct browser & agent commands (zero Node/Puppeteer dependency):
+///   t3-relay open <url> [-p PORT] [--json]
+///   t3-relay close <target> [-p PORT]
+///   t3-relay activate <target> [-p PORT]
+///   t3-relay navigate <target> <url> [-p PORT]
+///   t3-relay eval <target> <js> [-p PORT] [--await]
+///   t3-relay screenshot <target> [-o PATH] [--jpeg] [--full-page] [-p PORT]
+///   t3-relay snapshot <target> [-p PORT]
+///   t3-relay click <target> <selector> [-p PORT]
+///   t3-relay type <target> <selector> <text> [--append] [-p PORT]
+///   t3-relay mcp [-p PORT]
 namespace t3_relay
 
 pub const VERSION: str = "0.1.0"
 pub const DEFAULT_GROUP_TITLE: str = "t3"
 pub const DEFAULT_GROUP_COLOR: str = "cyan"
+
+/// Action for `t3-relay service <action>`.
+@derive(Copy, Eq)
+pub enum ServiceAction {
+    Install
+    Uninstall
+    Status
+}
 
 /// Parsed CLI command ready for execution.
 pub enum Command {
@@ -21,10 +42,33 @@ pub enum Command {
         group: Option<t3_relay.protocol.GroupConfig>,
         verbose: bool,
     }
+    Start {
+        port: u16,
+        token: Option<str>,
+        group: Option<t3_relay.protocol.GroupConfig>,
+        verbose: bool,
+    }
+    Service {
+        action: ServiceAction,
+        port: u16,
+        token: Option<str>,
+        group: Option<t3_relay.protocol.GroupConfig>,
+        verbose: bool,
+    }
     Install { dir: Option<str> }
     Status { port: u16, json: bool }
     Tabs { port: u16, json: bool }
     Stop { port: u16 }
+    Open { port: u16, url: str, json: bool }
+    Close { port: u16, target: str }
+    Activate { port: u16, target: str }
+    Navigate { port: u16, target: str, url: str }
+    Eval { port: u16, target: str, expression: str, await_promise: bool }
+    Screenshot { port: u16, target: str, out_path: Option<str>, format: str, full_page: bool }
+    Snapshot { port: u16, target: str }
+    Click { port: u16, target: str, selector: str }
+    TypeText { port: u16, target: str, selector: str, text: str, clear_first: bool }
+    Mcp { port: u16 }
     Help
     Version
 }
@@ -36,30 +80,47 @@ pub struct ArgError {
 
 pub fn usage_text() -> str {
     """
-    t3-relay $VERSION — Chrome / Helium CDP browser relay (written in Blood)
+    t3-relay $VERSION — Chrome / Helium CDP browser relay & native MCP server (written in Blood)
 
     Usage:
       t3-relay [serve] [-p PORT] [--token SECRET] [--no-group] [-v|--verbose]
-      t3-relay install [--dir PATH]
+      t3-relay start [-p PORT] [--token SECRET] [--no-group] [-v|--verbose]
+      t3-relay stop [-p PORT]
       t3-relay status [-p PORT] [--json]
       t3-relay tabs [-p PORT] [--json]
-      t3-relay stop [-p PORT]
+      t3-relay install [--dir PATH]
+      t3-relay service <install|uninstall|status> [-p PORT] [--token SECRET] [--no-group]
 
-    Commands:
-      serve      Start the local CDP relay on 127.0.0.1 (default command)
-      install    Write the MV3 Chrome/Helium extension to ~/.t3-relay/extension
-      status     Probe whether a relay is running and whether the extension is connected
-      tabs       List eligible browser tabs exposed by a running relay
-      stop       Gracefully stop a running t3-relay instance on the given port
+    Browser & Agent Commands:
+      t3-relay open <url> [-p PORT] [--json]
+      t3-relay close <target> [-p PORT]
+      t3-relay activate <target> [-p PORT]
+      t3-relay navigate <target> <url> [-p PORT]
+      t3-relay eval <target> <js> [-p PORT] [--await]
+      t3-relay screenshot <target> [-o PATH] [--jpeg] [--full-page] [-p PORT]
+      t3-relay snapshot <target> [-p PORT]
+      t3-relay click <target> <selector> [-p PORT]
+      t3-relay type <target> <selector> <text> [--append] [-p PORT]
+      t3-relay mcp [-p PORT]
+
+    Target Specifier (<target>):
+      PAGE<id>, numeric tab id, "active", or case-insensitive URL/title substring.
+      Discarded (sleeping) tabs are never woken during listing or bulk auto-attach —
+      only when explicitly targeted by a single-tab command.
 
     Options:
-      -p, --port PORT          Loopback port to listen on / probe (default: 9224, env: T3_RELAY_PORT)
+      -p, --port PORT          Loopback port (default: 9224, env: T3_RELAY_PORT)
       -t, --token SECRET       Shared secret required on /ext?token=... (env: T3_RELAY_TOKEN)
           --no-group           Do not gather claimed tabs into a Chrome/Helium tab group
           --group-title TITLE  Tab group title (default: t3)
           --group-color COLOR  Tab group color (default: cyan)
           --dir PATH           Target directory for `t3-relay install`
-          --json               Emit machine-readable JSON (for `status` and `tabs`)
+      -o, --out PATH           Output file path for `t3-relay screenshot` (default: screenshot.png)
+          --jpeg               Capture JPEG instead of PNG for `screenshot`
+          --full-page          Capture beyond viewport for `screenshot`
+          --await              Await returned Promise for `eval`
+          --append             Append instead of replacing value for `type`
+          --json               Emit machine-readable JSON (for `status`, `tabs`, `open`)
       -v, --verbose            Log relay lifecycle and RPC diagnostics to stderr
       -V, --version            Print version and exit
       -h, --help               Print this help and exit
@@ -77,6 +138,26 @@ priv fn parse_port(raw: str) -> u16 fails { ArgError } {
         fail ArgError { message: "port $n out of range (expected 1..65535)" }
     }
     n.to_u16()
+}
+
+priv fn is_known_subcommand(s: str) -> bool {
+    s == "serve"
+        || s == "start"
+        || s == "stop"
+        || s == "status"
+        || s == "tabs"
+        || s == "install"
+        || s == "service"
+        || s == "open"
+        || s == "close"
+        || s == "activate"
+        || s == "navigate"
+        || s == "eval"
+        || s == "screenshot"
+        || s == "snapshot"
+        || s == "click"
+        || s == "type"
+        || s == "mcp"
 }
 
 /// Parses argv + optional env defaults (`env_port`, `env_token`) into a `Command`.
@@ -103,11 +184,11 @@ pub fn parse_args(
         if first == "-V" || first == "--version" {
             return .Version
         }
-        if first == "serve" || first == "install" || first == "status" || first == "tabs" || first == "stop" {
+        if is_known_subcommand(first) {
             subcmd = first.clone()
             start_idx = 1
         } else if !first.starts_with("-") {
-            fail ArgError { message: "unknown command '$first' (expected serve, install, status, tabs, or stop)" }
+            fail ArgError { message: "unknown command '$first'" }
         }
     }
 
@@ -116,11 +197,26 @@ pub fn parse_args(
     let group_color = DEFAULT_GROUP_COLOR
     let verbose = false
     let json_out = false
+    let await_promise = false
+    let full_page = false
+    let format = "png"
+    let clear_first = true
     let install_dir: Option<str> = .None
+    let out_path: Option<str> = .None
+    let positionals: Vec<str> = []
+    let after_dd = false
 
     loop (i: u64 = start_idx) {
         if i >= args.len { break }
         let arg = args[i]
+        if after_dd {
+            positionals.push(arg.clone())
+            continue(i + 1)
+        }
+        if arg == "--" {
+            after_dd = true
+            continue(i + 1)
+        }
         if arg == "-h" || arg == "--help" {
             return .Help
         }
@@ -178,6 +274,31 @@ pub fn parse_args(
             install_dir = .Some(arg[6..arg.len()].clone())
             continue(i + 1)
         }
+        if arg == "-o" || arg == "--out" {
+            if i + 1 >= args.len { fail ArgError { message: "missing value for $arg" } }
+            out_path = .Some(args[i + 1].clone())
+            continue(i + 2)
+        }
+        if arg.starts_with("--out=") {
+            out_path = .Some(arg[6..arg.len()].clone())
+            continue(i + 1)
+        }
+        if arg == "--jpeg" || arg == "--jpg" {
+            format = "jpeg"
+            continue(i + 1)
+        }
+        if arg == "--full-page" {
+            full_page = true
+            continue(i + 1)
+        }
+        if arg == "--await" {
+            await_promise = true
+            continue(i + 1)
+        }
+        if arg == "--append" {
+            clear_first = false
+            continue(i + 1)
+        }
         if arg == "--json" {
             json_out = true
             continue(i + 1)
@@ -186,9 +307,43 @@ pub fn parse_args(
             verbose = true
             continue(i + 1)
         }
-        fail ArgError { message: "unknown argument '$arg'" }
+        if arg.starts_with("-") {
+            fail ArgError { message: "unknown flag '$arg'" }
+        }
+        positionals.push(arg.clone())
+        continue(i + 1)
     }
 
+    let group: Option<t3_relay.protocol.GroupConfig> = if group_enabled {
+        .Some(t3_relay.protocol.GroupConfig { title: group_title, color: group_color })
+    } else {
+        .None
+    }
+
+    if subcmd == "serve" {
+        if !positionals.is_empty() { fail ArgError { message: "unexpected argument '${positionals[0]}'" } }
+        return .Serve { port, token, group, verbose }
+    }
+    if subcmd == "start" {
+        if !positionals.is_empty() { fail ArgError { message: "unexpected argument '${positionals[0]}'" } }
+        return .Start { port, token, group, verbose }
+    }
+    if subcmd == "service" {
+        if positionals.is_empty() {
+            fail ArgError { message: "missing service action (expected install, uninstall, or status)" }
+        }
+        let act_str = positionals[0]
+        let action: ServiceAction = if act_str == "install" {
+            .Install
+        } else if act_str == "uninstall" {
+            .Uninstall
+        } else if act_str == "status" {
+            .Status
+        } else {
+            fail ArgError { message: "unknown service action '$act_str' (expected install, uninstall, or status)" }
+        }
+        return .Service { action, port, token, group, verbose }
+    }
     if subcmd == "install" {
         return .Install { dir: install_dir }
     }
@@ -201,12 +356,52 @@ pub fn parse_args(
     if subcmd == "stop" {
         return .Stop { port }
     }
-    let group: Option<t3_relay.protocol.GroupConfig> = if group_enabled {
-        .Some(t3_relay.protocol.GroupConfig { title: group_title, color: group_color })
-    } else {
-        .None
+    if subcmd == "mcp" {
+        return .Mcp { port }
     }
-    .Serve { port, token, group, verbose }
+    if subcmd == "open" {
+        let url = if positionals.is_empty() { "about:blank" } else { positionals[0].clone() }
+        return .Open { port, url, json: json_out }
+    }
+    if subcmd == "close" {
+        if positionals.is_empty() { fail ArgError { message: "usage: t3-relay close <target>" } }
+        return .Close { port, target: positionals[0].clone() }
+    }
+    if subcmd == "activate" {
+        if positionals.is_empty() { fail ArgError { message: "usage: t3-relay activate <target>" } }
+        return .Activate { port, target: positionals[0].clone() }
+    }
+    if subcmd == "navigate" {
+        if positionals.len() < 2 { fail ArgError { message: "usage: t3-relay navigate <target> <url>" } }
+        return .Navigate { port, target: positionals[0].clone(), url: positionals[1].clone() }
+    }
+    if subcmd == "eval" {
+        if positionals.len() < 2 { fail ArgError { message: "usage: t3-relay eval <target> <js>" } }
+        return .Eval { port, target: positionals[0].clone(), expression: positionals[1].clone(), await_promise }
+    }
+    if subcmd == "screenshot" {
+        let target = if positionals.is_empty() { "active" } else { positionals[0].clone() }
+        return .Screenshot { port, target, out_path, format, full_page }
+    }
+    if subcmd == "snapshot" {
+        let target = if positionals.is_empty() { "active" } else { positionals[0].clone() }
+        return .Snapshot { port, target }
+    }
+    if subcmd == "click" {
+        if positionals.len() < 2 { fail ArgError { message: "usage: t3-relay click <target> <selector>" } }
+        return .Click { port, target: positionals[0].clone(), selector: positionals[1].clone() }
+    }
+    if subcmd == "type" {
+        if positionals.len() < 3 { fail ArgError { message: "usage: t3-relay type <target> <selector> <text>" } }
+        return .TypeText {
+            port,
+            target: positionals[0].clone(),
+            selector: positionals[1].clone(),
+            text: positionals[2].clone(),
+            clear_first,
+        }
+    }
+    fail ArgError { message: "unknown command '$subcmd'" }
 }
 
 priv fn default_install_dir() -> str needs { std.sys.Env } {
@@ -232,8 +427,8 @@ priv fn run_install(dir_override: Option<str>) -> u8 needs { std.sys.Env, std.sy
     Finish setup in Chrome or Helium:
       1. Open chrome://extensions and enable Developer mode.
       2. Click "Load unpacked" and select: $dir
-      3. Start the relay:  t3-relay -p 9224
-         (or with auth:    t3-relay -p 9224 --token <secret>, then set the same token in extension options)
+      3. Start the relay:  t3-relay start -p 9224
+         (or with auth:    t3-relay start -p 9224 --token <secret>, then set the same token in extension options)
 
     The extension badge shows "on" once connected.
     """
@@ -249,30 +444,34 @@ priv fn run_status(port: u16, json: bool) -> u8 needs { std.sys.Net, std.sys.Std
             } catch {
                 std.json.Bad { .. } => "Chrome/unknown",
             }
-            let tabs_count: u64 = match t3_relay.server.probe_http_get(port, "/health") {
+            let (tabs_count, discarded_count): (u64, u64) = match t3_relay.server.probe_http_get(port, "/health") {
                 .Some((200, hbody)) => try {
-                    std.json.Cursor.new(hbody).u64_or("tabs", 0)?
+                    let hc = std.json.Cursor.new(hbody)
+                    (hc.u64_or("tabs", 0)?, hc.u64_or("discarded", 0)?)
                 } catch {
-                    std.json.Bad { .. } => 0,
+                    std.json.Bad { .. } => (0, 0),
                 },
-                _ => 0,
+                _ => (0, 0),
             }
             if json {
-                let out = std.bytes.Bytes.with_capacity(192)
+                let out = std.bytes.Bytes.with_capacity(224)
                 out.push_str(r#"{"running":true,"ready":true,"port":"#)
                 out.push_u64(port.to_u64())
                 out.push_str(r#","browser":"#)
                 std.json.push_str(mut out, browser)
                 out.push_str(r#","tabs":"#)
                 out.push_u64(tabs_count)
+                out.push_str(r#","discarded":"#)
+                out.push_u64(discarded_count)
                 out.push_str(r#","cdpUrl":"ws://127.0.0.1:"#)
                 out.push_u64(port.to_u64())
                 out.push_str("/cdp\"}\n")
                 std.sys.Stdio.write_out(out.view_of()) ?? ()
             } else {
+                let disc_suffix = if discarded_count > 0 { " ($discarded_count discarded)" } else { "" }
                 std.sys.Stdio.write_out("t3-relay running on http://127.0.0.1:$port\n") ?? ()
                 std.sys.Stdio.write_out("  status    connected ($browser)\n") ?? ()
-                std.sys.Stdio.write_out("  tabs      $tabs_count eligible\n") ?? ()
+                std.sys.Stdio.write_out("  tabs      $tabs_count eligible$disc_suffix\n") ?? ()
                 std.sys.Stdio.write_out("  cdp       ws://127.0.0.1:$port/cdp\n") ?? ()
             }
             0
@@ -282,7 +481,7 @@ priv fn run_status(port: u16, json: bool) -> u8 needs { std.sys.Net, std.sys.Std
                 let out = std.bytes.Bytes.with_capacity(128)
                 out.push_str(r#"{"running":true,"ready":false,"port":"#)
                 out.push_u64(port.to_u64())
-                out.push_str(",\"tabs\":0}\n")
+                out.push_str(",\"tabs\":0,\"discarded\":0}\n")
                 std.sys.Stdio.write_out(out.view_of()) ?? ()
             } else {
                 std.sys.Stdio.write_out("t3-relay running on http://127.0.0.1:$port\n") ?? ()
@@ -310,41 +509,37 @@ priv fn run_status(port: u16, json: bool) -> u8 needs { std.sys.Net, std.sys.Std
 }
 
 priv fn run_tabs(port: u16, json: bool) -> u8 needs { std.sys.Net, std.sys.Stdio } {
-    let .Some((200, body)) = t3_relay.server.probe_http_get(port, "/json/list") else {
-        std.sys.Stdio.eprintln("t3-relay is not reachable on http://127.0.0.1:$port")
-        return 1
-    }
     if json {
+        let .Some((200, body)) = t3_relay.server.probe_http_get(port, "/json/list") else {
+            std.sys.Stdio.eprintln("t3-relay is not reachable on http://127.0.0.1:$port")
+            return 1
+        }
         std.sys.Stdio.write_out("$body\n") ?? ()
         return 0
     }
-    let root = std.json.Cursor.new(body)
-    let count: u64 = 0
-    let ok: bool = try {
-        let iter = root
-        loop {
-            match iter.next_elem()? {
-                .None => break,
-                .Some(elem) => {
-                    let id = elem.str_or("id", "")?
-                    let title = elem.str_or("title", "")?
-                    let url = elem.str_or("url", "")?
-                    std.sys.Stdio.write_out("$id\t$title\t$url\n") ?? ()
-                    count += 1
-                    continue
-                },
-            }
-        }
-        true
+    let tabs = try {
+        t3_relay.cdp_client.list_tabs(port)?
     } catch {
-        std.json.Bad { .. } => false,
+        t3_relay.cdp_client.ClientError { message } => {
+            std.sys.Stdio.eprintln("t3-relay: $message")
+            return 1
+        },
     }
-    if !ok {
-        std.sys.Stdio.eprintln("t3-relay: malformed response from /json/list")
-        return 1
-    }
-    if count == 0 {
+    if tabs.is_empty() {
         std.sys.Stdio.write_out("(no eligible tabs; check `t3-relay status -p $port`)\n") ?? ()
+        return 0
+    }
+    for tab in tabs {
+        let flags = if tab.active && tab.discarded {
+            " [active,discarded]"
+        } else if tab.active {
+            " [active]"
+        } else if tab.discarded {
+            " [discarded]"
+        } else {
+            ""
+        }
+        std.sys.Stdio.write_out("${tab.id}$flags\t${tab.title}\t${tab.url}\n") ?? ()
     }
     0
 }
@@ -377,6 +572,110 @@ priv fn run_stop(port: u16) -> u8 needs {
     }
 }
 
+priv fn run_start(cfg: t3_relay.daemon.StartConfig) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let port = cfg.port
+    match t3_relay.daemon.start_daemon(cfg) {
+        .Started { pid, log_path } => {
+            let pid_str = match pid {
+                .Some(p) => " (pid $p)",
+                .None => "",
+            }
+            std.sys.Stdio.write_out("Started t3-relay on http://127.0.0.1:$port$pid_str\n") ?? ()
+            std.sys.Stdio.write_out("  log       $log_path\n") ?? ()
+            std.sys.Stdio.write_out("  cdp       ws://127.0.0.1:$port/cdp\n") ?? ()
+            0
+        },
+        .AlreadyRunning => {
+            std.sys.Stdio.write_out("t3-relay already running on http://127.0.0.1:$port.\n") ?? ()
+            0
+        },
+        .PortInUse => {
+            std.sys.Stdio.eprintln("t3-relay: port $port is already in use by another process (not t3-relay)")
+            1
+        },
+        .Failed { message } => {
+            std.sys.Stdio.eprintln("t3-relay start failed: $message")
+            1
+        },
+    }
+}
+
+priv fn run_service(
+    action: ServiceAction,
+    cfg: t3_relay.daemon.StartConfig,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let port = cfg.port
+    match action {
+        .Install => {
+            let plist = try {
+                t3_relay.daemon.service_install(cfg)?
+            } catch {
+                t3_relay.daemon.ServiceError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay service install failed: $message")
+                    return 1
+                },
+            }
+            std.sys.Stdio.write_out("Installed and loaded launchd agent ${t3_relay.daemon.service_label(port)}\n") ?? ()
+            std.sys.Stdio.write_out("  plist     $plist\n") ?? ()
+            std.sys.Stdio.write_out("  log       ${t3_relay.daemon.log_file_path(port)}\n") ?? ()
+            0
+        },
+        .Uninstall => {
+            let removed = try {
+                t3_relay.daemon.service_uninstall(port)?
+            } catch {
+                t3_relay.daemon.ServiceError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay service uninstall failed: $message")
+                    return 1
+                },
+            }
+            if removed {
+                std.sys.Stdio.write_out("Unloaded and removed launchd agent ${t3_relay.daemon.service_label(port)}.\n") ?? ()
+            } else {
+                std.sys.Stdio.write_out("Launchd agent ${t3_relay.daemon.service_label(port)} was not installed.\n") ?? ()
+            }
+            0
+        },
+        .Status => {
+            match t3_relay.daemon.service_status(port) {
+                .Installed { plist_path, loaded, relay_running, relay_ready } => {
+                    let loaded_s = if loaded { "yes" } else { "no" }
+                    let relay_s = if relay_ready {
+                        "connected"
+                    } else if relay_running {
+                        "running (waiting for extension)"
+                    } else {
+                        "stopped"
+                    }
+                    std.sys.Stdio.write_out("service   ${t3_relay.daemon.service_label(port)}\n") ?? ()
+                    std.sys.Stdio.write_out("  plist     $plist_path\n") ?? ()
+                    std.sys.Stdio.write_out("  loaded    $loaded_s\n") ?? ()
+                    std.sys.Stdio.write_out("  relay     $relay_s\n") ?? ()
+                    if loaded && relay_running { 0 } else { 1 }
+                },
+                .NotInstalled { plist_path } => {
+                    std.sys.Stdio.write_out("service   ${t3_relay.daemon.service_label(port)} (not installed)\n") ?? ()
+                    std.sys.Stdio.write_out("  plist     $plist_path\n") ?? ()
+                    1
+                },
+            }
+        },
+    }
+}
+
 /// Program entry point.
 pub fn main() -> u8 needs {
     std.sys.Env,
@@ -386,6 +685,7 @@ pub fn main() -> u8 needs {
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Signals,
+    std.sys.Random,
     std.sys.Stdio,
 } {
     let args = std.os.args()
@@ -412,8 +712,129 @@ pub fn main() -> u8 needs {
         .Status { port, json } => run_status(port, json),
         .Tabs { port, json } => run_tabs(port, json),
         .Stop { port } => run_stop(port),
+        .Start { port, token, group, verbose } => {
+            run_start(t3_relay.daemon.StartConfig { port, token, group, verbose })
+        },
+        .Service { action, port, token, group, verbose } => {
+            run_service(action, t3_relay.daemon.StartConfig { port, token, group, verbose })
+        },
         .Serve { port, token, group, verbose } => {
             t3_relay.server.serve(t3_relay.server.ServerConfig { port, token, group, verbose })
         },
+        .Open { port, url, json } => {
+            try {
+                let tid = t3_relay.cdp_client.open_tab(port, url)?
+                if json {
+                    std.sys.Stdio.write_out("{\"targetId\":\"$tid\"}\n") ?? ()
+                } else {
+                    std.sys.Stdio.write_out("$tid\n") ?? ()
+                }
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay open: $message")
+                    1
+                },
+            }
+        },
+        .Close { port, target } => {
+            try {
+                let tid = t3_relay.cdp_client.close_tab(port, target)?
+                std.sys.Stdio.write_out("Closed $tid\n") ?? ()
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay close: $message")
+                    1
+                },
+            }
+        },
+        .Activate { port, target } => {
+            try {
+                let tab = t3_relay.cdp_client.activate_tab(port, target)?
+                std.sys.Stdio.write_out("Activated ${tab.id} (${tab.title})\n") ?? ()
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay activate: $message")
+                    1
+                },
+            }
+        },
+        .Navigate { port, target, url } => {
+            try {
+                let res = t3_relay.cdp_client.navigate_tab(port, target, url)?
+                std.sys.Stdio.write_out("$res\n") ?? ()
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay navigate: $message")
+                    1
+                },
+            }
+        },
+        .Eval { port, target, expression, await_promise } => {
+            try {
+                let res = t3_relay.cdp_client.eval_js(port, target, expression, await_promise)?
+                std.sys.Stdio.write_out("$res\n") ?? ()
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay eval: $message")
+                    1
+                },
+            }
+        },
+        .Screenshot { port, target, out_path, format, full_page } => {
+            let ext = if format == "jpeg" { "jpg" } else { "png" }
+            let path = out_path ?? "screenshot.$ext"
+            try {
+                let n = t3_relay.cdp_client.screenshot_to_file(port, target, path, format, full_page)?
+                std.sys.Stdio.write_out("Saved $n bytes to $path\n") ?? ()
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay screenshot: $message")
+                    1
+                },
+            }
+        },
+        .Snapshot { port, target } => {
+            try {
+                let snap = t3_relay.cdp_client.snapshot_tab(port, target)?
+                std.sys.Stdio.write_out("$snap\n") ?? ()
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay snapshot: $message")
+                    1
+                },
+            }
+        },
+        .Click { port, target, selector } => {
+            try {
+                let res = t3_relay.cdp_client.click_selector(port, target, selector)?
+                std.sys.Stdio.write_out("$res\n") ?? ()
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay click: $message")
+                    1
+                },
+            }
+        },
+        .TypeText { port, target, selector, text, clear_first } => {
+            try {
+                let res = t3_relay.cdp_client.type_selector(port, target, selector, text, clear_first)?
+                std.sys.Stdio.write_out("$res\n") ?? ()
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    std.sys.Stdio.eprintln("t3-relay type: $message")
+                    1
+                },
+            }
+        },
+        .Mcp { port } => t3_relay.mcp.serve_stdio(port),
     }
 }

@@ -51,6 +51,7 @@ pub struct TabState {
     pub window_id: i64,
     pub pinned: bool,
     pub group_id: i64,
+    pub discarded: bool,
     pub attached: bool,
     pub banned: bool,
     pub announced: bool,
@@ -164,6 +165,17 @@ pub fn RelayBridge.eligible_tab_count(b: RelayBridge) -> u64 {
     count
 }
 
+/// Number of eligible tabs currently discarded (sleeping under Memory Saver).
+pub fn RelayBridge.discarded_tab_count(b: RelayBridge) -> u64 {
+    let count: u64 = 0
+    for tab_id in b.tabs.keys_view() {
+        if b.tabs.get_view(tab_id) is .Some(tab) {
+            if is_eligible(tab) && tab.discarded { count += 1 }
+        }
+    }
+    count
+}
+
 /// Payload for `GET /json/version`.
 pub fn RelayBridge.version_json(b: RelayBridge, ws_url: str) -> str {
     let browser = match b.ext_info {
@@ -190,6 +202,8 @@ pub fn RelayBridge.list_targets_json(b: RelayBridge) -> str {
                     url: tab.url.clone(),
                     attached: tab.attached,
                     can_access_opener: false,
+                    active: tab.active,
+                    discarded: tab.discarded,
                 })
             }
         }
@@ -280,6 +294,7 @@ fn tab_state_from_snapshot(snap: t3_relay.protocol.TabSnapshot) -> TabState {
         window_id: snap.window_id,
         pinned: snap.pinned,
         group_id: snap.group_id,
+        discarded: snap.discarded,
         attached: false,
         banned: false,
         announced: false,
@@ -461,7 +476,7 @@ fn on_hello(
             let was_attached = t.attached
             t.attached = attached_now.contains(tid)
             t.attaching = false
-            let needs_reattach = was_attached && !t.attached && has_session_holders(b, tid)
+            let needs_reattach = was_attached && !t.attached && !t.discarded && has_session_holders(b, tid)
             b.tabs.insert(tid, move t)
             if needs_reattach {
                 reattach_ids.push(tid)
@@ -469,7 +484,7 @@ fn on_hello(
         }
     }
     for tid in reattach_ids {
-        ensure_attached(mut b, tid, .ReattachAfterHello { tab_id: tid }, now_ms, mut out)
+        ensure_attached(mut b, tid, false, .ReattachAfterHello { tab_id: tid }, now_ms, mut out)
     }
     sync_grouping(mut b, now_ms, mut out)
     out.push(.Log { message: "extension connected (tabs=${b.tabs.len()}, version=$version_log)" })
@@ -728,10 +743,12 @@ fn handle_browser_command(
             reply_ok(conn_id, cmd.id, .None, "{}", mut out)
             return
         }
+        // Never wake or bulk-attach discarded/sleeping tabs during Target.setAutoAttach;
+        // doing so would reload dozens of Memory Saver tabs at once.
         let eligible_ids: Vec<i64> = []
         for tid in b.tabs.keys_view() {
             if b.tabs.get_view(tid) is .Some(tab) {
-                if is_eligible(tab) { eligible_ids.push(tid) }
+                if is_eligible(tab) && !tab.discarded { eligible_ids.push(tid) }
             }
         }
         if eligible_ids.is_empty() {
@@ -749,7 +766,7 @@ fn handle_browser_command(
             remaining: total,
         })
         for tid in eligible_ids {
-            ensure_attached(mut b, tid, .AutoAttachBatch { batch_id }, now_ms, mut out)
+            ensure_attached(mut b, tid, false, .AutoAttachBatch { batch_id }, now_ms, mut out)
         }
         return
     }
@@ -769,9 +786,11 @@ fn handle_browser_command(
             reply_error(conn_id, cmd.id, .None, "No target with id $shown", CDP_ERROR_SERVER, mut out)
             return
         }
+        // Explicit single-tab attach may wake that specific discarded tab.
         ensure_attached(
             mut b,
             parsed.tab_id,
+            true,
             .SingleAttach { conn_id, cdp_id: cmd.id, session_id: .None, kind: parsed.kind, tab_id: parsed.tab_id },
             now_ms,
             mut out,
@@ -909,6 +928,7 @@ fn complete_rpc_ok(
                 let t = tab
                 t.attached = true
                 t.attaching = false
+                t.discarded = false
                 b.tabs.insert(tab_id, move t)
             }
             resolve_attach_waiters(mut b, tab_id, true, now_ms, mut out)
@@ -974,10 +994,12 @@ fn complete_rpc_err(
     match cont {
         .AttachTab { tab_id } => {
             out.push(.Log { message: "attach failed (tab=$tab_id): $err_msg" })
+            let is_discarded_skip = err_msg.contains("discarded")
             if b.tabs.remove(tab_id) is .Some(tab) {
                 let t = tab
                 t.attaching = false
-                t.banned = true
+                // Never permanently ban a tab merely because it was discarded/sleeping.
+                if !is_discarded_skip { t.banned = true }
                 b.tabs.insert(tab_id, move t)
             }
             resolve_attach_waiters(mut b, tab_id, false, now_ms, mut out)
@@ -1125,7 +1147,7 @@ fn on_tab_upsert(
         },
         .Some(prev) => {
             let t = prev
-            if t.url != snap.url { t.banned = false }
+            if t.url != snap.url || (t.discarded && !snap.discarded) { t.banned = false }
             // User dragging tab out of the relay group is a permanent opt-out.
             if t.grouped {
                 if t.relay_group_id is .Some(rgid) {
@@ -1141,14 +1163,15 @@ fn on_tab_upsert(
             t.window_id = snap.window_id
             t.pinned = snap.pinned
             t.group_id = snap.group_id
+            t.discarded = snap.discarded
             b.tabs.insert(tid, move t)
         },
     }
     if silent { return }
     sync_tab_grouping(mut b, tid, now_ms, mut out)
 
-    let (eligible, was_announced, attached) = match b.tabs.get_view(tid) {
-        .Some(tab) => (is_eligible(tab), tab.announced, tab.attached),
+    let (eligible, was_announced, attached, discarded) = match b.tabs.get_view(tid) {
+        .Some(tab) => (is_eligible(tab), tab.announced, tab.attached, tab.discarded),
         .None => return,
     }
     if eligible && !was_announced {
@@ -1172,13 +1195,13 @@ fn on_tab_upsert(
                     emit_event(cid, "Target.targetCreated", .Some(ti_json.clone()), .None, mut out)
                     emit_event(cid, "Target.targetCreated", .Some(pi_json.clone()), .None, mut out)
                 }
-                if conn.auto_attach {
+                if conn.auto_attach && !discarded {
                     auto_conns.push(cid)
                 }
             }
         }
         for cid in auto_conns {
-            ensure_attached(mut b, tid, .AutoAttachNewTab { conn_id: cid, tab_id: tid }, now_ms, mut out)
+            ensure_attached(mut b, tid, false, .AutoAttachNewTab { conn_id: cid, tab_id: tid }, now_ms, mut out)
         }
         return
     }
@@ -1430,6 +1453,7 @@ fn emit_tab_attached(mut b: RelayBridge, conn_id: u64, tab_id: i64, mut out: Vec
 fn ensure_attached(
     mut b: RelayBridge,
     tab_id: i64,
+    wake: bool,
     move waiter: AttachWaiter,
     now_ms: u64,
     mut out: Vec<BridgeAction>,
@@ -1461,7 +1485,15 @@ fn ensure_attached(
         t.attaching = true
         b.tabs.insert(tab_id, move t)
     }
-    let _ = send_rpc_tab_op(mut b, "attach", tab_id, .AttachTab { tab_id }, now_ms, mut out)
+    b.rpc_seq += 1
+    let rpc_id = b.rpc_seq
+    let payload = t3_relay.protocol.encode_rpc_attach(rpc_id, tab_id, wake)
+    b.pending_rpc.insert(rpc_id, PendingRpc {
+        op: "attach",
+        deadline_ms: now_ms + RPC_TIMEOUT_MS,
+        cont: .AttachTab { tab_id },
+    })
+    out.push(.SendExt { text: payload })
 }
 
 fn resolve_attach_waiters(
