@@ -10,7 +10,7 @@ fn test_cfg() -> t3_relay.daemon.StartConfig {
     }
 }
 
-test "initialize returns MCP protocolVersion, tools capability, and t3-relay serverInfo" {
+test "initialize returns MCP protocolVersion, tools capability, serverInfo, and agent instructions" {
     provide { std.sys.Host } {
         let reply = t3_relay.mcp.handle_message(test_cfg(), false, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
         assert reply.is_some()
@@ -19,6 +19,9 @@ test "initialize returns MCP protocolVersion, tools capability, and t3-relay ser
             assert body.contains("\"protocolVersion\":\"2024-11-05\"")
             assert body.contains("\"name\":\"t3-relay\"")
             assert body.contains("\"tools\":{}")
+            assert body.contains("\"instructions\":")
+            assert body.contains("relay_doctor")
+            assert body.contains("github.com/bilalbayram/t3-relay/issues/new")
         }
     }
 }
@@ -33,7 +36,7 @@ test "notifications return None and ping returns empty object" {
     }
 }
 
-test "tools/list advertises all 11 browser tools as valid JSON" {
+test "tools/list advertises all 12 browser tools as valid JSON" {
     provide { std.sys.Host } {
         let reply = t3_relay.mcp.handle_message(test_cfg(), false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let .Some(body) = reply else { assert false; return }
@@ -50,7 +53,8 @@ test "tools/list advertises all 11 browser tools as valid JSON" {
                 },
             }
         }
-        assert count == 11
+        assert count == 12
+        assert body.contains("\"relay_doctor\"")
         assert body.contains("\"eval_js\"")
         assert body.contains("\"screenshot\"")
         assert body.contains("\"snapshot\"")

@@ -1,0 +1,62 @@
+name: Bug report
+description: Report a bug, protocol error, or crash in t3-relay (humans or coding agents)
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **t3-relay**!
+        Before submitting, please run `t3-relay doctor` (or the `relay_doctor` MCP tool) and paste its output below.
+        **Never include `--token` secrets, cookies, private URLs/titles, or page contents.**
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise summary of the error and what you expected to happen.
+      placeholder: e.g. `t3-relay eval` timed out when attaching to a newly opened tab in Helium.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: browser
+    attributes:
+      label: Browser
+      options:
+        - Helium
+        - Google Chrome
+        - Chromium
+        - Brave
+        - Arc
+        - Other Chromium-based browser
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / command or MCP tool
+      description: Exact CLI command (with token redacted) or MCP tool + arguments that triggered the issue.
+      placeholder: |
+        1. `t3-relay start -p 9224`
+        2. Called MCP tool `screenshot` with `{ "target": "active" }`
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`t3-relay doctor` output"
+      description: Paste the sanitized diagnostic bundle from `t3-relay doctor` (or `relay_doctor`).
+      render: markdown
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I confirmed this report contains no `--token` secrets, cookies, auth headers, private tab URLs/titles, or page contents.
+          required: true

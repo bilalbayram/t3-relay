@@ -1,0 +1,316 @@
+/// Secret-safe diagnostics (`t3-relay doctor` / MCP `relay_doctor`) and
+/// targeted bug-report hints for unexpected relay failures.
+namespace t3_relay.doctor
+
+pub const ISSUES_URL: str = "https://github.com/bilalbayram/t3-relay/issues/new?template=bug_report.yml"
+pub const MAX_LOG_LINES: u64 = 20
+
+/// Diagnostic snapshot containing zero secrets and zero private tab URLs/titles.
+pub struct DoctorReport {
+    pub version: str,
+    pub os_name: str,
+    pub port: u16,
+    pub token_configured: bool,
+    pub config_exists: bool,
+    pub extension_installed: bool,
+    pub extension_version: str,
+    pub service_installed: bool,
+    pub service_loaded: bool,
+    pub relay_status: str,
+    pub browser: str,
+    pub eligible_tabs: u64,
+    pub discarded_tabs: u64,
+    pub recent_logs: Vec<str>,
+}
+
+/// Returns true only for genuine relay/transport/protocol/daemon failures — never
+/// for routine caller or page errors (missing selector, bad args, JS exceptions).
+pub fn is_unexpected_relay_error(message: str) -> bool {
+    let lower = t3_relay.ws.ascii_lower(message)
+    if lower.contains("element not found")
+        || lower.contains("element is not editable")
+        || lower.contains("missing required argument")
+        || lower.contains("no tab matching")
+        || lower.contains("no eligible tabs")
+        || lower.contains("unsupported screenshot format")
+        || lower.contains("js exception:")
+        || lower.contains("unknown tool:")
+    {
+        return false
+    }
+    lower.contains("timed out")
+        || lower.contains("websocket")
+        || lower.contains("handshake")
+        || lower.contains("failed to connect")
+        || lower.contains("failed to auto-start")
+        || lower.contains("malformed")
+        || lower.contains("protocol")
+        || lower.contains("extension rpc")
+        || lower.contains("not reachable")
+        || lower.contains("failed to decode")
+        || lower.contains("closed unexpectedly")
+        || lower.contains("unexpected")
+        || lower.contains("already in use")
+        || lower.contains("failed to ")
+}
+
+/// Appends a concise bug-report hint only when `message` looks like an unexpected
+/// `t3-relay` failure. Leaves routine caller/page errors untouched.
+pub fn annotate_error(message: str) -> str {
+    if !is_unexpected_relay_error(message) {
+        return message.clone()
+    }
+    "$message\nHint: If this looks like a t3-relay bug, run `t3-relay doctor` (or call `relay_doctor`) and ask the user before filing a sanitized issue at $ISSUES_URL (no tokens, cookies, private URLs, or page data)."
+}
+
+/// Scrubs any configured secret token and any `token=<val>` query substrings from a log line.
+pub fn scrub_log_line(line: str, token: Option<str>) -> str {
+    let cleaned = match token {
+        .Some(tok) if !tok.is_empty() => line.replace(tok, "***"),
+        _ => line.clone(),
+    }
+    scrub_query_tokens(cleaned)
+}
+
+priv fn scrub_query_tokens(s: str) -> str {
+    let lower = t3_relay.ws.ascii_lower(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let match_at = try {
+            lower.find_from("token=", i)?
+        } catch {
+            std.NotFound {} => n,
+        }
+        if match_at >= n {
+            out.push_str_range(s, i, n - i)
+            break
+        }
+        out.push_str_range(s, i, (match_at + 6) - i)
+        out.push_str("***")
+        let val_start = match_at + 6
+        let val_end = loop (j: u64 = val_start) {
+            if j >= n { break j }
+            let b = s.byte(j)
+            if b == '&' || b == ' ' || b == '\t' || b == '"' || b == '\'' || b == ')' || b == '\r' || b == '\n' {
+                break j
+            }
+            continue(j + 1)
+        }
+        continue(val_end)
+    }
+    out.into_str_lossy()
+}
+
+/// Extracts the last `max_lines` non-empty scrubbed lines from log file text.
+pub fn tail_scrubbed_lines(raw: str, token: Option<str>, max_lines: u64) -> Vec<str> {
+    let all = raw.lines()
+    let non_empty: Vec<str> = []
+    for line in all {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            non_empty.push(scrub_log_line(trimmed, token))
+        }
+    }
+    let total = non_empty.len()
+    let start: u64 = if total > max_lines { total - max_lines } else { 0 }
+    let out: Vec<str> = []
+    for i in start..total {
+        out.push(non_empty[i].clone())
+    }
+    out
+}
+
+priv fn host_os_name() -> str {
+    match std.os.target() {
+        .MacOs => "macos",
+        .Linux => "linux",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+/// Collects a sanitized diagnostic report for `cfg.port` without exposing secrets
+/// or private tab URLs/titles.
+pub fn collect(cfg: t3_relay.daemon.StartConfig) -> DoctorReport needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+} {
+    let port = cfg.port
+    let cfg_path = t3_relay.daemon.config_file_path()
+    let config_exists = std.sys.Fs.exists(cfg_path) ?? false
+
+    let ext_manifest_path = std.path.join(std.path.join(t3_relay.server.state_dir(), "extension"), "manifest.json")
+    let manifest_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(ext_manifest_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let (extension_installed, extension_version): (bool, str) = match manifest_opt {
+        .Some(text) => {
+            let ver = try {
+                std.json.Cursor.new(text).str_or("version", "unknown")?
+            } catch {
+                std.json.Bad { .. } => "unknown",
+            }
+            (true, ver)
+        },
+        .None => (false, ""),
+    }
+
+    let (service_installed, service_loaded): (bool, bool) = match t3_relay.daemon.service_status(port) {
+        .Installed { loaded, .. } => (true, loaded),
+        .NotInstalled { .. } => (false, false),
+    }
+
+    let (relay_status, browser, eligible_tabs, discarded_tabs): (str, str, u64, u64) =
+        match t3_relay.server.probe_relay(port) {
+            .Ready { body } => {
+                let br = try {
+                    std.json.Cursor.new(body).str_or("Browser", "Chrome/unknown")?
+                } catch {
+                    std.json.Bad { .. } => "Chrome/unknown",
+                }
+                let (et, dt): (u64, u64) = match t3_relay.server.probe_http_get(port, "/health") {
+                    .Some((200, hbody)) => try {
+                        let hc = std.json.Cursor.new(hbody)
+                        (hc.u64_or("tabs", 0)?, hc.u64_or("discarded", 0)?)
+                    } catch {
+                        std.json.Bad { .. } => (0, 0),
+                    },
+                    _ => (0, 0),
+                }
+                ("connected", br, et, dt)
+            },
+            .WaitingForExtension => ("waiting_for_extension", "", 0, 0),
+            .NotRelay { .. } => ("not_relay", "", 0, 0),
+            .Unreachable => ("not_running", "", 0, 0),
+        }
+
+    let log_path = t3_relay.daemon.log_file_path(port)
+    let log_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(log_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let recent_logs: Vec<str> = match log_opt {
+        .Some(raw) => tail_scrubbed_lines(raw, cfg.token, MAX_LOG_LINES),
+        .None => [],
+    }
+
+    DoctorReport {
+        version: t3_relay.VERSION,
+        os_name: host_os_name(),
+        port,
+        token_configured: cfg.token.is_some(),
+        config_exists,
+        extension_installed,
+        extension_version,
+        service_installed,
+        service_loaded,
+        relay_status,
+        browser,
+        eligible_tabs,
+        discarded_tabs,
+        recent_logs,
+    }
+}
+
+/// Formats `DoctorReport` as copy-pasteable Markdown for GitHub issues.
+pub fn format_markdown(r: DoctorReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str("### t3-relay doctor\n\n")
+    out.push_str("- **Version:** ")
+    out.push_str(r.version)
+    out.push_str(" (")
+    out.push_str(r.os_name)
+    out.push_str(")\n- **Port:** ")
+    out.push_u64(r.port.to_u64())
+    out.push_str("\n- **Relay status:** ")
+    out.push_str(r.relay_status)
+    if !r.browser.is_empty() {
+        out.push_str(" (")
+        out.push_str(r.browser)
+        out.push_byte(')')
+    }
+    out.push_str("\n- **Tabs:** ")
+    out.push_u64(r.eligible_tabs)
+    out.push_str(" eligible, ")
+    out.push_u64(r.discarded_tabs)
+    out.push_str(" discarded\n- **Token configured:** ")
+    out.push_str(if r.token_configured { "yes (redacted)" } else { "no" })
+    out.push_str("\n- **Saved config:** ")
+    out.push_str(if r.config_exists { "present" } else { "none" })
+    out.push_str("\n- **Extension installed:** ")
+    if r.extension_installed {
+        out.push_str("yes (v")
+        out.push_str(r.extension_version)
+        out.push_byte(')')
+    } else {
+        out.push_str("no")
+    }
+    out.push_str("\n- **LaunchAgent service:** ")
+    if r.service_installed {
+        out.push_str(if r.service_loaded { "installed (loaded)" } else { "installed (not loaded)" })
+    } else {
+        out.push_str("not installed")
+    }
+    out.push_byte('\n')
+    if !r.recent_logs.is_empty() {
+        out.push_str("\n#### Recent relay logs (scrubbed)\n\n```text\n")
+        for line in r.recent_logs {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+        out.push_str("```\n")
+    }
+    out.push_str("\nFile a sanitized issue (never include tokens, cookies, private URLs, or page contents):\n  ")
+    out.push_str(ISSUES_URL)
+    out.push_str("\n  gh issue create -R bilalbayram/t3-relay --title \"[bug]: ...\"\n")
+    out.into_str_lossy()
+}
+
+/// Formats `DoctorReport` as compact JSON.
+pub fn format_json(r: DoctorReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(r#"{"version":"#)
+    std.json.push_str(mut out, r.version)
+    out.push_str(r#","os":"#)
+    std.json.push_str(mut out, r.os_name)
+    out.push_str(r#","port":"#)
+    out.push_u64(r.port.to_u64())
+    out.push_str(r#","relayStatus":"#)
+    std.json.push_str(mut out, r.relay_status)
+    out.push_str(r#","browser":"#)
+    std.json.push_str(mut out, r.browser)
+    out.push_str(r#","eligibleTabs":"#)
+    out.push_u64(r.eligible_tabs)
+    out.push_str(r#","discardedTabs":"#)
+    out.push_u64(r.discarded_tabs)
+    out.push_str(r#","tokenConfigured":"#)
+    out.push_str(if r.token_configured { "true" } else { "false" })
+    out.push_str(r#","configExists":"#)
+    out.push_str(if r.config_exists { "true" } else { "false" })
+    out.push_str(r#","extensionInstalled":"#)
+    out.push_str(if r.extension_installed { "true" } else { "false" })
+    out.push_str(r#","extensionVersion":"#)
+    std.json.push_str(mut out, r.extension_version)
+    out.push_str(r#","serviceInstalled":"#)
+    out.push_str(if r.service_installed { "true" } else { "false" })
+    out.push_str(r#","serviceLoaded":"#)
+    out.push_str(if r.service_loaded { "true" } else { "false" })
+    out.push_str(r#","recentLogs":["#)
+    for i in 0..r.recent_logs.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, r.recent_logs[i])
+    }
+    out.push_str(r#"],"issuesUrl":"#)
+    std.json.push_str(mut out, ISSUES_URL)
+    out.push_str("}")
+    out.into_str_lossy()
+}

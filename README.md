@@ -37,6 +37,7 @@ t3-relay start [-p PORT] [--token SECRET] [--no-group] [-v|--verbose]
 t3-relay ensure [-p PORT] [--token SECRET] [--wait MS]
 t3-relay stop [-p PORT]
 t3-relay status [-p PORT] [--json]
+t3-relay doctor [-p PORT] [--json]
 t3-relay tabs [-p PORT] [--json]
 t3-relay config <show|set> [-p PORT] [--token SECRET] [--no-group]
 t3-relay install [--dir PATH]
@@ -73,7 +74,21 @@ Register `t3-relay mcp` as a stdio MCP server in any coding agent (T3 Code, Clau
 }
 ```
 
-Exposed MCP tools: `relay_status`, `list_tabs`, `open_tab`, `close_tab`, `activate_tab`, `navigate`, `eval_js`, `snapshot`, `screenshot`, `click`, `type_text`.
+Exposed MCP tools: `relay_status`, `relay_doctor`, `list_tabs`, `open_tab`, `close_tab`, `activate_tab`, `navigate`, `eval_js`, `snapshot`, `screenshot`, `click`, `type_text`.
+
+## Troubleshooting & Feedback
+
+Hit a bug, protocol error, or browser quirk (as a human or coding agent)?
+
+```sh
+t3-relay doctor
+```
+
+`t3-relay doctor` (or the `relay_doctor` MCP tool) prints a **sanitized** diagnostic bundle — version, OS, relay/extension/service state, tab counts, and scrubbed relay logs — with **no `--token` secrets and no private tab URLs/titles**.
+
+Please ask before auto-submitting from an agent, and file issues at:
+- https://github.com/bilalbayram/t3-relay/issues/new?template=bug_report.yml
+- or `gh issue create -R bilalbayram/t3-relay --title "[bug]: ..."`
 
 ## Discarded / Sleeping Tabs
 

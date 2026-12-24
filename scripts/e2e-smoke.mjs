@@ -170,6 +170,9 @@ try {
 					},
 				}),
 			);
+		} else if (msg.op === "removeTab") {
+			extWs.send(JSON.stringify({ t: "tabRemoved", tabId: msg.tabId }));
+			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: {} }));
 		} else if (msg.op === "send" && msg.method === "Page.captureScreenshot") {
 			const data = useBigShot ? bigPayload : smallPngB64;
 			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { data } }));
@@ -321,11 +324,18 @@ try {
 	const mcpLines = mcpStdout.trim().split("\n").map(l => JSON.parse(l));
 	assert(mcpLines.length === 5, `expected 5 JSON-RPC replies (notification silent), got ${mcpLines.length}`);
 	assert(mcpLines[0].result.serverInfo.name === "t3-relay", "bad MCP initialize");
-	assert(mcpLines[1].result.tools.length === 11, `expected 11 MCP tools, got ${mcpLines[1].result.tools.length}`);
+	assert(mcpLines[0].result.instructions.includes("relay_doctor"), "MCP initialize should include agent feedback instructions");
+	assert(mcpLines[1].result.tools.length === 12, `expected 12 MCP tools, got ${mcpLines[1].result.tools.length}`);
 	assert(JSON.parse(mcpLines[2].result.content[0].text).ready === true, "bad MCP relay_status");
 	assert(mcpLines[3].result.content[0].text === '"title-of-42"', "bad MCP eval_js");
 	assert(mcpLines[4].result.content[0].type === "image" && mcpLines[4].result.content[0].mimeType === "image/png", "bad MCP inline screenshot");
-	console.log("  [ok] native stdio MCP server (initialize, tools/list, relay_status, eval_js, inline image screenshot)");
+
+	// Also verify `t3-relay doctor --json` reports sanitized diagnostics with zero token leakage.
+	const docRaw = await runBin(["doctor", "-p", String(PORT), "--token", TOKEN, "--json"]);
+	assert(!docRaw.includes(TOKEN), "doctor output MUST NEVER include token");
+	const docJson = JSON.parse(docRaw);
+	assert(docJson.relayStatus === "connected" && docJson.tokenConfigured === true && docJson.eligibleTabs === 2, `bad doctor json: ${docRaw}`);
+	console.log("  [ok] native stdio MCP server (12 tools + instructions) & sanitized `doctor`");
 
 	// 11. Abrupt raw TCP disconnect (SIGPIPE immunity)
 	await new Promise(resolve => {

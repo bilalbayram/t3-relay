@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Usage & troubleshooting docs
+    url: https://github.com/bilalbayram/t3-relay#readme
+    about: Setup, CLI/MCP usage, discarded-tab behavior, and `t3-relay doctor`.

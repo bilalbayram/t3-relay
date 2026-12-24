@@ -73,6 +73,9 @@ test "parses start, ensure, config, service, install, status, tabs, and stop sub
     let st = t3_relay.parse_args(["status", "-p", "9229", "--json"], .None, .None)?
     assert st is .Status { port: 9229, json: true }
 
+    let doc = t3_relay.parse_args(["doctor", "-p", "9229", "--json"], .None, .None)?
+    assert doc is .Doctor { cfg, json: true } && cfg.port == 9229
+
     let tb = t3_relay.parse_args(["tabs", "-p", "9229", "--json", "--no-auto-start"], .None, .None)?
     assert tb is .Tabs { cfg, json: true, auto_start: false } && cfg.port == 9229
 

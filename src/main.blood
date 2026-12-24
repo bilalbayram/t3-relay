@@ -53,6 +53,7 @@ pub enum Command {
     Config { action: ConfigAction, cfg: t3_relay.daemon.StartConfig }
     Install { dir: Option<str> }
     Status { port: u16, json: bool }
+    Doctor { cfg: t3_relay.daemon.StartConfig, json: bool }
     Tabs { cfg: t3_relay.daemon.StartConfig, json: bool, auto_start: bool }
     Stop { port: u16 }
     Open { cfg: t3_relay.daemon.StartConfig, url: str, json: bool, auto_start: bool }
@@ -98,6 +99,7 @@ pub fn usage_text() -> str {
       t3-relay ensure [-p PORT] [--token SECRET] [--wait MS]
       t3-relay stop [-p PORT]
       t3-relay status [-p PORT] [--json]
+      t3-relay doctor [-p PORT] [--json]
       t3-relay tabs [-p PORT] [--json]
       t3-relay config <show|set> [-p PORT] [--token SECRET] [--no-group]
       t3-relay install [--dir PATH]
@@ -138,6 +140,9 @@ pub fn usage_text() -> str {
       -v, --verbose            Log relay lifecycle and RPC diagnostics to stderr
       -V, --version            Print version and exit
       -h, --help               Print this help and exit
+
+    Bugs & feedback (run `t3-relay doctor`; never include tokens, cookies, or private URLs):
+      https://github.com/bilalbayram/t3-relay/issues/new?template=bug_report.yml
     """
 }
 
@@ -169,6 +174,7 @@ priv fn is_known_subcommand(s: str) -> bool {
         || s == "ensure"
         || s == "stop"
         || s == "status"
+        || s == "doctor"
         || s == "tabs"
         || s == "config"
         || s == "install"
@@ -416,6 +422,9 @@ pub fn parse_args(
     }
     if subcmd == "status" {
         return .Status { port, json: json_out }
+    }
+    if subcmd == "doctor" {
+        return .Doctor { cfg, json: json_out }
     }
     if subcmd == "tabs" {
         return .Tabs { cfg, json: json_out, auto_start }
@@ -872,6 +881,30 @@ priv fn run_service(
     }
 }
 
+priv fn run_doctor(
+    cfg: t3_relay.daemon.StartConfig,
+    json: bool,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let report = t3_relay.doctor.collect(cfg)
+    if json {
+        std.sys.Stdio.write_out("${t3_relay.doctor.format_json(report)}\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out(t3_relay.doctor.format_markdown(report)) ?? ()
+    }
+    0
+}
+
+priv fn eprint_cli_error(verb: str, message: str) needs { std.sys.Stdio } {
+    let annotated = t3_relay.doctor.annotate_error(message)
+    std.sys.Stdio.eprintln("t3-relay $verb: $annotated")
+}
+
 /// Program entry point.
 pub fn main() -> u8 needs {
     std.sys.Env,
@@ -907,6 +940,7 @@ pub fn main() -> u8 needs {
         },
         .Install { dir } => run_install(dir),
         .Status { port, json } => run_status(port, json),
+        .Doctor { cfg, json } => run_doctor(cfg, json),
         .Tabs { cfg, json, auto_start } => run_tabs(cfg, json, auto_start),
         .Stop { port } => run_stop(port),
         .Start { cfg } => run_start(cfg),
@@ -933,7 +967,7 @@ pub fn main() -> u8 needs {
                 0
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
-                    std.sys.Stdio.eprintln("t3-relay open: $message")
+                    eprint_cli_error("open", message)
                     1
                 },
             }
@@ -946,7 +980,7 @@ pub fn main() -> u8 needs {
                 0
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
-                    std.sys.Stdio.eprintln("t3-relay close: $message")
+                    eprint_cli_error("close", message)
                     1
                 },
             }
@@ -959,7 +993,7 @@ pub fn main() -> u8 needs {
                 0
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
-                    std.sys.Stdio.eprintln("t3-relay activate: $message")
+                    eprint_cli_error("activate", message)
                     1
                 },
             }
@@ -972,7 +1006,7 @@ pub fn main() -> u8 needs {
                 0
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
-                    std.sys.Stdio.eprintln("t3-relay navigate: $message")
+                    eprint_cli_error("navigate", message)
                     1
                 },
             }
@@ -985,7 +1019,7 @@ pub fn main() -> u8 needs {
                 0
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
-                    std.sys.Stdio.eprintln("t3-relay eval: $message")
+                    eprint_cli_error("eval", message)
                     1
                 },
             }
@@ -1000,7 +1034,7 @@ pub fn main() -> u8 needs {
                 0
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
-                    std.sys.Stdio.eprintln("t3-relay screenshot: $message")
+                    eprint_cli_error("screenshot", message)
                     1
                 },
             }
@@ -1013,7 +1047,7 @@ pub fn main() -> u8 needs {
                 0
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
-                    std.sys.Stdio.eprintln("t3-relay snapshot: $message")
+                    eprint_cli_error("snapshot", message)
                     1
                 },
             }
@@ -1026,7 +1060,7 @@ pub fn main() -> u8 needs {
                 0
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
-                    std.sys.Stdio.eprintln("t3-relay click: $message")
+                    eprint_cli_error("click", message)
                     1
                 },
             }
@@ -1039,7 +1073,7 @@ pub fn main() -> u8 needs {
                 0
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
-                    std.sys.Stdio.eprintln("t3-relay type: $message")
+                    eprint_cli_error("type", message)
                     1
                 },
             }

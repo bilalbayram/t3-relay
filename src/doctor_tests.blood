@@ -1,0 +1,66 @@
+/// Unit tests for secret-safe `t3-relay doctor` diagnostics and targeted error hints.
+namespace t3_relay.doctor_tests
+
+test "scrub_log_line masks explicit token and any query token parameters" {
+    let line = "connect ws://127.0.0.1:9224/ext?foo=1&token=supersecret99&bar=2 raw=my-tok"
+    let scrubbed = t3_relay.doctor.scrub_log_line(line, .Some("my-tok"))
+    assert !scrubbed.contains("supersecret99")
+    assert !scrubbed.contains("my-tok")
+    assert scrubbed.contains("token=***&bar=2")
+    assert scrubbed.contains("raw=***")
+}
+
+test "tail_scrubbed_lines keeps only the last N non-empty scrubbed lines" {
+    let raw = "l1\n\nl2 token=abc\nl3\nl4\n"
+    let lines = t3_relay.doctor.tail_scrubbed_lines(raw, .None, 3)
+    assert lines.len() == 3
+    assert lines[0] == "l2 token=***"
+    assert lines[1] == "l3"
+    assert lines[2] == "l4"
+}
+
+test "annotate_error adds issue hint only for unexpected relay/transport errors" {
+    // Routine caller/page errors must NOT get spammed with issue links.
+    let sel_err = "Element not found: button.missing"
+    assert t3_relay.doctor.annotate_error(sel_err) == sel_err
+    let js_err = "JS exception: ReferenceError: foo is not defined"
+    assert t3_relay.doctor.annotate_error(js_err) == js_err
+    let arg_err = "missing required argument 'target'"
+    assert t3_relay.doctor.annotate_error(arg_err) == arg_err
+
+    // Genuine relay/transport/RPC failures DO get the sanitized issue hint.
+    let rpc_err = "CDP Runtime.evaluate failed: extension rpc 'send' timed out after 20000ms"
+    let annotated = t3_relay.doctor.annotate_error(rpc_err)
+    assert annotated.contains("t3-relay doctor")
+    assert annotated.contains("github.com/bilalbayram/t3-relay/issues/new")
+}
+
+test "format_markdown and format_json omit secrets and produce valid output" {
+    let r = t3_relay.doctor.DoctorReport {
+        version: "0.1.0",
+        os_name: "macos",
+        port: 9224,
+        token_configured: true,
+        config_exists: true,
+        extension_installed: true,
+        extension_version: "0.1.0",
+        service_installed: false,
+        service_loaded: false,
+        relay_status: "connected",
+        browser: "Chrome/159.0.0.0",
+        eligible_tabs: 12,
+        discarded_tabs: 3,
+        recent_logs: ["t3-relay listening on http://127.0.0.1:9224"],
+    }
+    let md = t3_relay.doctor.format_markdown(r)
+    assert md.contains("Token configured:** yes (redacted)")
+    assert md.contains("12 eligible, 3 discarded")
+    assert md.contains("github.com/bilalbayram/t3-relay/issues/new")
+
+    let js = t3_relay.doctor.format_json(r)
+    let c = std.json.Cursor.new(js)
+    assert c.str_or("relayStatus", "")? == "connected"
+    assert c.u64_or("eligibleTabs", 0)? == 12
+    assert c.u64_or("discardedTabs", 0)? == 3
+    assert c.bool_or("tokenConfigured", false)?
+}
