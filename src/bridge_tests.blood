@@ -1058,3 +1058,90 @@ test "relay-created and scripting-driven tabs stay sticky-grouped after one-shot
     h.send_cdp(c_snap2, r#"{"id":3,"method":"T3.snapshot","params":{"targetId":"PAGE1","wake":true}}"#)
     assert h.rpcs_of("group").len() == 2
 }
+
+test "createTab includes inline group config and avoids redundant group RPC when extension groups inline" {
+    let h = Harness.new(default_group())
+    h.connect_ext(1, "[]")
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":10,"method":"Target.createTarget","params":{"url":"https://inline.example/"}}"#)
+    let creates = h.rpcs_of("createTab")
+    assert creates.len() == 1
+    assert creates[0].contains("\"group\":{\"title\":\"t3\",\"color\":\"cyan\"}")
+    // Extension creates + groups tab 12 inline and returns groupId 888.
+    h.ack_op(1, "createTab", "{\"tab\":${tab_json(12, "https://inline.example/", false, 888)},\"groupId\":888}")
+    assert h.rpcs_of("group").is_empty()
+    // Closing one-shot client keeps tab 12 sticky-grouped (no ungroup!).
+    let a: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(conn, h.now_ms, mut a)
+    h.drain(move a)
+    assert h.rpcs_of("ungroup").is_empty()
+}
+
+test "hello adopts existing relayGroupIds across daemon restarts and respects drag-out opt-out" {
+    let h = Harness.new(default_group())
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_connected(1, mut actions)
+    let t1 = tab_json(1, "https://kept.example/", false, 777)
+    let t2 = tab_json(2, "https://user-group.example/", false, 999)
+    let hello = "{\"t\":\"hello\",\"userAgent\":\"ua\",\"browserVersion\":\"Chrome/159.0.0.0\",\"tabs\":[$t1,$t2],\"attachedTabIds\":[],\"relayGroupIds\":[777],\"capabilities\":[\"background\",\"scripting\"]}"
+    h.bridge.ext_message(1, hello, h.now_ms, mut actions)
+    h.drain(move actions)
+    // Tab 1 was already in relay group 777 -> adopted without emitting redundant group RPC.
+    assert h.rpcs_of("group").is_empty()
+    // User drags tab 1 out of group 777 -> opts out; subsequent scripting call does NOT re-group it.
+    h.send_ext(1, "{\"t\":\"tabUpdated\",\"tab\":${tab_json(1, "https://kept.example/", false, -1)}}")
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":20,"method":"T3.snapshot","params":{"targetId":"PAGE1","wake":true}}"#)
+    assert h.rpcs_of("group").is_empty()
+}
+
+test "raw CDP active driving (Page.navigate / Input) auto-groups for connection lifetime" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(3, "https://pw.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    let s3 = h.attach_page(1, conn, 3)
+    h.send_cdp(conn, "{\"id\":30,\"sessionId\":\"$s3\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://pw.example/2\"}}")
+    assert h.rpcs_of("group").len() == 1
+    assert h.rpcs_of("group")[0].contains("\"tabIds\":[3]")
+    h.ack_op(1, "group", r#"{"grouped":{"3":600}}"#)
+    // Disconnecting raw CDP client ungroups its non-sticky claim.
+    let a: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(conn, h.now_ms, mut a)
+    h.drain(move a)
+    assert h.rpcs_of("ungroup").len() == 1
+}
+
+test "late GroupBatch ACK after raw client disconnect immediately ungroups and reconnect keeps conn claims non-sticky" {
+    let h = Harness.new(default_group())
+    let tabs = "[${tab_json(4, "https://late-grp.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let c1 = h.connect_cdp()
+    let s4 = h.attach_page(1, c1, 4)
+    h.send_cdp(c1, "{\"id\":40,\"sessionId\":\"$s4\",\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://late-grp.example/2\"}}")
+    assert h.rpcs_of("group").len() == 1
+    // Client disconnects BEFORE extension ACKs the group RPC.
+    let a_close: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(c1, h.now_ms, mut a_close)
+    h.drain(move a_close)
+    // Late group ACK arrives -> bridge must immediately emit ungroup!
+    h.ack_op(1, "group", r#"{"grouped":{"4":610}}"#)
+    assert h.rpcs_of("ungroup").len() == 1
+
+    // Now c2 claims tab 4 non-stickily, extension reconnects reporting relayGroupIds=[610],
+    // and closing c2 MUST still ungroup tab 4 (not promoted to sticky!).
+    let c2 = h.connect_cdp()
+    let s4b = h.attach_page(1, c2, 4)
+    h.send_cdp(c2, "{\"id\":41,\"sessionId\":\"$s4b\",\"method\":\"T3.claimTarget\"}")
+    h.ack_op(1, "group", r#"{"grouped":{"4":610}}"#)
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_connected(2, mut actions)
+    let t4_grouped = tab_json(4, "https://late-grp.example/2", false, 610)
+    let hello2 = "{\"t\":\"hello\",\"userAgent\":\"ua\",\"browserVersion\":\"Chrome/159.0.0.0\",\"tabs\":[$t4_grouped],\"attachedTabIds\":[],\"relayGroupIds\":[610],\"capabilities\":[\"background\",\"scripting\"]}"
+    h.bridge.ext_message(2, hello2, h.now_ms, mut actions)
+    h.drain(move actions)
+    let a_close2: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(c2, h.now_ms, mut a_close2)
+    h.drain(move a_close2)
+    assert h.rpcs_of("ungroup").len() == 2
+}

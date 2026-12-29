@@ -137,6 +137,6 @@ Zero external dependencies — built purely on Blood `std`:
 make sync-assets   # Regenerate src/assets.blood after editing extension/
 make check         # blood check
 make lint          # blood lint
-make test          # blood test (73 unit/parity/asset-sync tests)
+make test          # blood test (77 unit/parity/asset-sync tests)
 make smoke         # Release build + 16-stage live E2E suite (daemon, 2 MiB shot, discarded tabs, CLI, MCP, worker helpers)
 ```

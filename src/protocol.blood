@@ -44,6 +44,7 @@ pub enum ExtMessage {
         browser_version: str,
         tabs: Vec<TabSnapshot>,
         attached_tab_ids: Vec<i64>,
+        relay_group_ids: Vec<i64>,
         capabilities: Vec<str>,
     }
     RpcResult {
@@ -149,6 +150,19 @@ pub fn parse_ext_message(raw: str) -> ExtMessage fails { std.json.Bad } {
                 }
             }
         }
+        let relay_group_ids: Vec<i64> = []
+        if root.opt_field("relayGroupIds")? is .Some(grp_cur) {
+            let iter = grp_cur
+            loop {
+                match iter.next_elem()? {
+                    .None => break,
+                    .Some(elem) => {
+                        relay_group_ids.push(elem.as_i64()?)
+                        continue
+                    },
+                }
+            }
+        }
         let capabilities: Vec<str> = []
         if root.opt_field("capabilities")? is .Some(cap_cur) {
             let iter = cap_cur
@@ -162,7 +176,7 @@ pub fn parse_ext_message(raw: str) -> ExtMessage fails { std.json.Bad } {
                 }
             }
         }
-        return .Hello { user_agent, browser_version, tabs, attached_tab_ids, capabilities }
+        return .Hello { user_agent, browser_version, tabs, attached_tab_ids, relay_group_ids, capabilities }
     }
     if tag == "rpcResult" {
         let id = root.field("id")?.as_u64()?
@@ -223,12 +237,14 @@ pub fn parse_cdp_command(raw: str) -> Option<CdpCommand> {
     }
 }
 
-/// Parses `{ "tab": TabSnapshot }` from a `createTab` RPC result.
-pub fn parse_create_tab_result(result_raw: Option<str>) -> Option<TabSnapshot> {
+/// Parses `{ "tab": TabSnapshot, "groupId"?: i64 }` from a `createTab` RPC result.
+pub fn parse_create_tab_result(result_raw: Option<str>) -> Option<(TabSnapshot, Option<i64>)> {
     let .Some(raw) = result_raw else { return .None }
     let root = std.json.Cursor.new(raw)
     try {
-        .Some(parse_tab_snapshot(root.field("tab")?)?)
+        let snap = parse_tab_snapshot(root.field("tab")?)?
+        let gid = root.opt_i64("groupId")?
+        .Some((snap, gid))
     } catch {
         std.json.Bad { .. } => .None,
     }
@@ -358,15 +374,27 @@ pub fn encode_rpc_tab_op(id: u64, op: str, tab_id: i64) -> str {
     finish_json(move out)
 }
 
-/// Encodes `{"t":"rpc","id":N,"op":"createTab","url":...,"background":true|false}`.
-pub fn encode_rpc_create_tab(id: u64, url: str, background: bool = true) -> str {
-    let out = std.bytes.Bytes.with_capacity(112)
+/// Encodes `{"t":"rpc","id":N,"op":"createTab","url":...,"background":true|false,"group"?:{"title":...,"color":...}}`.
+pub fn encode_rpc_create_tab(
+    id: u64,
+    url: str,
+    background: bool = true,
+    group: Option<GroupConfig> = .None,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
     out.push_byte('{')
     push_kv_str(mut out, "t", "rpc", false)
     push_kv_u64(mut out, "id", id, true)
     push_kv_str(mut out, "op", "createTab", true)
     push_kv_str(mut out, "url", url, true)
     push_kv_bool(mut out, "background", background, true)
+    if group is .Some(g) {
+        out.push_str(r#","group":{"title":"#)
+        std.json.push_str(mut out, g.title)
+        out.push_str(r#","color":"#)
+        std.json.push_str(mut out, g.color)
+        out.push_byte('}')
+    }
     out.push_byte('}')
     finish_json(move out)
 }
@@ -677,7 +705,7 @@ pub fn encode_version_info(browser: str, user_agent: str, ws_url: str) -> str {
     push_kv_str(mut out, "V8-Version", "", true)
     push_kv_str(mut out, "WebKit-Version", "", true)
     push_kv_str(mut out, "webSocketDebuggerUrl", ws_url, true)
-    push_kv_str(mut out, "t3RelayVersion", "0.2.2", true)
+    push_kv_str(mut out, "t3RelayVersion", "0.2.3", true)
     out.push_byte('}')
     finish_json(move out)
 }

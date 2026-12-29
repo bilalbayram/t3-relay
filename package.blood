@@ -1,5 +1,5 @@
 Package {
     name: "t3_relay"
-    version: "0.2.2"
+    version: "0.2.3"
     entry: "t3_relay.main"
 }

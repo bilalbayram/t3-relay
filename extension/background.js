@@ -18,6 +18,7 @@ const DEFAULT_PORT = 9224;
 const PING_INTERVAL_MS = 20_000;
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 10_000;
+const RESTORE_GROUPS_GRACE_MS = 10_000;
 const KEEPALIVE_ALARM = "t3-relay-keepalive";
 const GROUP_TITLE_KEY = "t3GroupTitle";
 
@@ -25,6 +26,7 @@ let ws = null;
 let reconnectDelay = RECONNECT_MIN_MS;
 let pingTimer = null;
 let reconnectTimer = null;
+let restoreGroupsTimer = null;
 let connectionState = "disconnected"; // "disconnected" | "connecting" | "connected"
 let activePort = DEFAULT_PORT;
 let connectPending = false;
@@ -159,20 +161,45 @@ async function groupTabs(tabIds, title, color) {
 	return { grouped };
 }
 
-/** Dissolve every relay-titled group when the relay disconnects. */
-async function restoreGroups() {
-	if (!chrome.tabGroups || typeof chrome.tabs.ungroup !== "function") return;
+async function loadRelayGroupTitle() {
 	if (!relayGroupTitle) {
 		const stored = await chrome.storage.session.get({ [GROUP_TITLE_KEY]: "" }).catch(() => ({ [GROUP_TITLE_KEY]: "" }));
 		const raw = stored[GROUP_TITLE_KEY];
 		relayGroupTitle = typeof raw === "string" && raw ? raw : null;
 	}
-	if (!relayGroupTitle) return;
-	const groups = await chrome.tabGroups.query({ title: relayGroupTitle }).catch(() => []);
+	return relayGroupTitle;
+}
+
+/** Dissolve every relay-titled group when the relay stays disconnected. */
+async function restoreGroups() {
+	if (ws && ws.readyState === WebSocket.OPEN) return;
+	if (!chrome.tabGroups || typeof chrome.tabs.ungroup !== "function") return;
+	const title = await loadRelayGroupTitle();
+	if (!title) return;
+	const groups = await chrome.tabGroups.query({ title }).catch(() => []);
+	if (ws && ws.readyState === WebSocket.OPEN) return;
 	for (const group of groups) {
 		const tabs = await chrome.tabs.query({ groupId: group.id }).catch(() => []);
 		const ids = tabs.map(tab => tab.id).filter(id => id !== undefined);
 		if (ids.length > 0) await chrome.tabs.ungroup(ids).catch(() => {});
+	}
+}
+
+function scheduleRestoreGroups() {
+	// Do not extend the grace timer on repeated failed reconnect attempts.
+	if (restoreGroupsTimer !== null) return;
+	restoreGroupsTimer = setTimeout(() => {
+		restoreGroupsTimer = null;
+		if (!ws || ws.readyState !== WebSocket.OPEN) {
+			void enqueueGroupOp(() => restoreGroups());
+		}
+	}, RESTORE_GROUPS_GRACE_MS);
+}
+
+function cancelRestoreGroups() {
+	if (restoreGroupsTimer !== null) {
+		clearTimeout(restoreGroupsTimer);
+		restoreGroupsTimer = null;
 	}
 }
 
@@ -210,12 +237,23 @@ async function buildHello() {
 	if (chrome.scripting && typeof chrome.scripting.executeScript === "function") {
 		capabilities.push("scripting");
 	}
+	const relayGroupIds = [];
+	if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
+		const title = await loadRelayGroupTitle();
+		if (title) {
+			const existingGroups = await chrome.tabGroups.query({ title }).catch(() => []);
+			for (const g of existingGroups) {
+				if (typeof g.id === "number") relayGroupIds.push(g.id);
+			}
+		}
+	}
 	return {
 		t: "hello",
 		userAgent: navigator.userAgent,
 		browserVersion: versionMatch ? versionMatch[0] : "Chrome/unknown",
 		tabs: snapshots,
 		attachedTabIds: Array.from(ownAttachedTabs),
+		relayGroupIds,
 		capabilities,
 	};
 }
@@ -481,9 +519,22 @@ async function runRpc(msg, socket) {
 		case "createTab": {
 			const createProps = { url: msg.url, active: msg.background === false };
 			if (typeof msg.windowId === "number") createProps.windowId = msg.windowId;
-			const tab = await chrome.tabs.create(createProps);
+			let tab = await chrome.tabs.create(createProps);
+			let groupId;
+			if (tab.id !== undefined && msg.group && typeof msg.group.title === "string" && msg.group.title) {
+				try {
+					const res = await enqueueGroupOp(() => groupTabs([tab.id], msg.group.title, msg.group.color || "cyan"));
+					if (res && res.grouped && typeof res.grouped[String(tab.id)] === "number") {
+						groupId = res.grouped[String(tab.id)];
+						tab = await chrome.tabs.get(tab.id).catch(() => tab);
+					}
+				} catch {
+					// Best-effort inline grouping; bridge will still track/retry if needed.
+				}
+			}
 			const snap = snapshot(tab);
 			if (!snap) throw new Error("created tab has no id");
+			if (groupId !== undefined) return { tab: snap, groupId };
 			return { tab: snap };
 		}
 		case "removeTab":
@@ -604,7 +655,6 @@ async function detachAllOwnedTabs() {
 
 function runDisconnectCleanup() {
 	const task = disconnectCleanup.then(async () => {
-		await restoreGroups();
 		await detachAllOwnedTabs();
 	});
 	disconnectCleanup = task.catch(() => {});
@@ -643,6 +693,7 @@ async function connect() {
 	socket.onopen = () => {
 		connectionState = "connected";
 		reconnectDelay = RECONNECT_MIN_MS;
+		cancelRestoreGroups();
 		void setBadge(true);
 		void buildHello().then(hello => {
 			if (ws === socket) post(hello);
@@ -664,6 +715,7 @@ async function connect() {
 			pingTimer = null;
 		}
 		void setBadge(false);
+		scheduleRestoreGroups();
 		void runDisconnectCleanup().finally(() => {
 			if (!ws) scheduleReconnect();
 		});

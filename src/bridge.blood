@@ -450,8 +450,8 @@ pub fn RelayBridge.ext_message(
         .Ping => {
             out.push(.SendExt { text: t3_relay.protocol.encode_pong() })
         },
-        .Hello { user_agent, browser_version, tabs, attached_tab_ids, capabilities } => {
-            on_hello(mut b, user_agent, browser_version, tabs, attached_tab_ids, capabilities, now_ms, mut out)
+        .Hello { user_agent, browser_version, tabs, attached_tab_ids, relay_group_ids, capabilities } => {
+            on_hello(mut b, user_agent, browser_version, tabs, attached_tab_ids, relay_group_ids, capabilities, now_ms, mut out)
         },
         .RpcResult { id, ok, result_raw, error } => {
             let .Some(pending) = b.pending_rpc.remove(id) else { return }
@@ -522,6 +522,7 @@ fn on_hello(
     browser_version: str,
     tabs: Vec<t3_relay.protocol.TabSnapshot>,
     attached_tab_ids: Vec<i64>,
+    relay_group_ids: Vec<i64>,
     capabilities: Vec<str>,
     now_ms: u64,
     mut out: Vec<BridgeAction>,
@@ -534,8 +535,12 @@ fn on_hello(
     }
     let seen: Set<i64> = Set.new()
     let attached_now: Set<i64> = Set.new()
+    let known_relay_groups: Set<i64> = Set.new()
     for tid in attached_tab_ids {
         let _ = attached_now.insert(tid)
+    }
+    for gid in relay_group_ids {
+        let _ = known_relay_groups.insert(gid)
     }
     for snap in tabs {
         let _ = seen.insert(snap.tab_id)
@@ -565,6 +570,16 @@ fn on_hello(
                 t.raw_cdp_dirty = true
             }
             let has_holders = has_session_holders(b, tid)
+            let has_conn_claim = has_connection_claim(b, tid)
+            // Adopt tabs already inside the relay's tab group across daemon restarts.
+            // Preserve non-sticky semantics when a live CDP connection already owns the claim.
+            if b.group.is_some() && !t.pinned && !t.group_opt_out && t.group_id != -1 && known_relay_groups.contains(t.group_id) {
+                t.grouped = true
+                t.relay_group_id = .Some(t.group_id)
+                if !has_conn_claim {
+                    t.sticky_claimed = true
+                }
+            }
             let needs_reattach = !t.attached && !t.discarded && has_holders
             let is_orphan_attached = t.attached && !has_holders
             b.tabs.insert(tid, move t)
@@ -698,6 +713,18 @@ fn is_warm_reusable_cdp_method(method: str) -> bool {
         || method == "Page.getFrameTree"
 }
 
+/// True for active driving CDP methods (navigation, screenshots, synthetic input)
+/// from raw CDP clients (Playwright/Puppeteer) that warrant grouping under the relay
+/// debug tab group without triggering on passive discovery (`Page.enable`, `Page.getFrameTree`).
+fn is_active_driving_cdp_method(method: str) -> bool {
+    method == "Page.navigate"
+        || method == "Page.captureScreenshot"
+        || method == "Input.dispatchMouseEvent"
+        || method == "Input.dispatchKeyEvent"
+        || method == "Input.insertText"
+        || method == "Input.dispatchTouchEvent"
+}
+
 fn forward_to_tab(
     mut b: RelayBridge,
     conn_id: u64,
@@ -734,6 +761,11 @@ fn forward_to_tab(
     if b.ext_socket_id.is_none() {
         reply_error(conn_id, cmd.id, cmd.session_id, "relay extension is not connected", CDP_ERROR_SERVER, mut out)
         return
+    }
+    // Group tabs actively driven by raw CDP clients (Playwright/Puppeteer) for the
+    // connection's lifetime, without grouping during passive discovery scans.
+    if real_session_id.is_none() && is_active_driving_cdp_method(cmd.method) {
+        claim_tab(mut b, conn_id, tab_id, false, now_ms, mut out)
     }
     // Mark stateful raw CDP sessions (e.g. Fetch.enable, Debugger.enable, Network.enable)
     // so they detach immediately when the client disconnects instead of lingering for idle TTL.
@@ -984,7 +1016,7 @@ fn handle_browser_command(
         }
         b.rpc_seq += 1
         let rpc_id = b.rpc_seq
-        let payload = t3_relay.protocol.encode_rpc_create_tab(rpc_id, url, background)
+        let payload = t3_relay.protocol.encode_rpc_create_tab(rpc_id, url, background, b.group)
         b.pending_rpc.insert(rpc_id, PendingRpc {
             op: "createTab",
             deadline_ms: now_ms + RPC_TIMEOUT_MS,
@@ -1164,7 +1196,7 @@ fn complete_rpc_ok(
             }
         },
         .CreateTab { conn_id, cdp_id, session_id } => {
-            let .Some(snap) = t3_relay.protocol.parse_create_tab_result(result_raw) else {
+            let .Some((snap, inline_gid)) = t3_relay.protocol.parse_create_tab_result(result_raw) else {
                 if b.conns.contains(conn_id) {
                     reply_error(conn_id, cdp_id, session_id, "malformed createTab result", CDP_ERROR_SERVER, mut out)
                 }
@@ -1172,6 +1204,18 @@ fn complete_rpc_ok(
             }
             let tid = snap.tab_id
             on_tab_upsert(mut b, snap, false, now_ms, mut out)
+            if inline_gid is .Some(gid) {
+                if b.tabs.remove(tid) is .Some(tab) {
+                    let t = tab
+                    t.grouped = true
+                    t.grouping = false
+                    t.sticky_claimed = true
+                    t.group_id = gid
+                    t.relay_group_id = .Some(gid)
+                    b.tabs.insert(tid, move t)
+                    out.push(.Log { message: "tab grouped inline (tab=$tid, group=$gid)" })
+                }
+            }
             // Tabs created by the relay stay grouped across one-shot CLI/MCP calls
             // until closed, dragged out by the user, or relay shutdown.
             claim_tab(mut b, conn_id, tid, true, now_ms, mut out)
@@ -1202,6 +1246,7 @@ fn complete_rpc_ok(
         },
         .GroupBatch { tab_ids } => {
             let grouped = t3_relay.protocol.parse_group_result(result_raw)
+            let reconciled: Vec<i64> = []
             for tid in tab_ids {
                 if b.tabs.remove(tid) is .Some(tab) {
                     let t = tab
@@ -1209,13 +1254,19 @@ fn complete_rpc_ok(
                     if grouped.get_view(tid) is .Some(gid) {
                         let group_id = gid.to_owned()
                         t.grouped = true
+                        t.group_id = group_id
                         t.relay_group_id = .Some(group_id)
+                        reconciled.push(tid)
                         out.push(.Log { message: "tab grouped (tab=$tid, group=$group_id)" })
                     }
                     b.tabs.insert(tid, move t)
                 }
             }
             b.group_draining = false
+            // Recheck claims in case a non-sticky raw CDP client disconnected before ACK.
+            for tid in reconciled {
+                sync_tab_grouping(mut b, tid, now_ms, mut out)
+            }
             drain_group_queue(mut b, now_ms, mut out)
         },
         .FireAndForget => (),
@@ -1574,16 +1625,20 @@ fn claim_tab(mut b: RelayBridge, conn_id: u64, tab_id: i64, sticky: bool, now_ms
     sync_tab_grouping(mut b, tab_id, now_ms, mut out)
 }
 
-fn is_claimed(b: RelayBridge, tab_id: i64) -> bool {
-    if b.tabs.get_view(tab_id) is .Some(tab) {
-        if tab.sticky_claimed { return true }
-    }
+fn has_connection_claim(b: RelayBridge, tab_id: i64) -> bool {
     for cid in b.conns.keys_view() {
         if b.conns.get_view(cid) is .Some(conn) {
             if conn.claims.contains(tab_id) { return true }
         }
     }
     false
+}
+
+fn is_claimed(b: RelayBridge, tab_id: i64) -> bool {
+    if b.tabs.get_view(tab_id) is .Some(tab) {
+        if tab.sticky_claimed { return true }
+    }
+    has_connection_claim(b, tab_id)
 }
 
 fn is_group_worthy(b: RelayBridge, tab: TabState) -> bool {

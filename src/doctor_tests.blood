@@ -37,13 +37,13 @@ test "annotate_error adds issue hint only for unexpected relay/transport errors"
 
 test "format_markdown and format_json omit secrets and produce valid output" {
     let r = t3_relay.doctor.DoctorReport {
-        version: "0.2.2",
+        version: "0.2.3",
         os_name: "macos",
         port: 9224,
         token_configured: true,
         config_exists: true,
         extension_installed: true,
-        extension_version: "0.2.2",
+        extension_version: "0.2.3",
         service_installed: false,
         service_loaded: false,
         relay_status: "connected",
