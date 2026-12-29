@@ -18,11 +18,12 @@ test "xml_escape escapes all five XML special characters" {
     assert t3_relay.daemon.xml_escape("a & b < \"c\" > 'd'") == "a &amp; b &lt; &quot;c&quot; &gt; &apos;d&apos;"
 }
 
-test "render_launchd_plist default config omits optional flags and EnvironmentVariables" {
+test "render_launchd_plist emits explicit --no-group and --background so saved config cannot override it" {
     let cfg = t3_relay.daemon.StartConfig {
         port: 9224,
         token: .None,
-        group: default_group(),
+        group: .None,
+        background_mode: true,
         verbose: false,
     }
     let plist = t3_relay.daemon.render_launchd_plist(
@@ -36,24 +37,36 @@ test "render_launchd_plist default config omits optional flags and EnvironmentVa
     assert plist.contains("<string>serve</string>")
     assert plist.contains("<string>-p</string>")
     assert plist.contains("<string>9224</string>")
+    assert plist.contains("<string>--no-group</string>")
+    assert plist.contains("<string>--background</string>")
     assert plist.contains("<key>RunAtLoad</key>\n  <true/>")
     assert plist.contains("<key>KeepAlive</key>\n  <true/>")
     assert plist.contains("<key>StandardOutPath</key>\n  <string>/Users/alice/.t3-relay/relay-9224.log</string>")
     assert plist.contains("<key>StandardErrorPath</key>\n  <string>/Users/alice/.t3-relay/relay-9224.log</string>")
-    assert !plist.contains("--no-group")
+    assert !plist.contains("<string>--group</string>")
+    assert !plist.contains("--allow-focus")
     assert !plist.contains("--group-title")
     assert !plist.contains("--group-color")
     assert !plist.contains("<string>-v</string>")
     assert !plist.contains("--token")
     assert !plist.contains("EnvironmentVariables")
     assert !plist.contains("T3_RELAY_TOKEN")
+
+    // Reparsing the emitted child args against conflicting saved config preserves explicit overrides.
+    let conflicting_saved = t3_relay.daemon.SavedConfig {
+        group_enabled: .Some(true),
+        background_mode: .Some(false),
+    }
+    let reparsed = t3_relay.parse_args(["serve", "-p", "9224", "--no-group", "--background"], .None, .None, conflicting_saved)?
+    assert reparsed is .Serve { cfg: c } && c.group.is_none() && c.background_mode
 }
 
-test "render_launchd_plist includes --no-group when grouping is disabled" {
+test "render_launchd_plist includes --group and --allow-focus when explicitly configured" {
     let cfg = t3_relay.daemon.StartConfig {
         port: 9225,
         token: .None,
-        group: .None,
+        group: default_group(),
+        background_mode: false,
         verbose: false,
     }
     let plist = t3_relay.daemon.render_launchd_plist(
@@ -61,7 +74,8 @@ test "render_launchd_plist includes --no-group when grouping is disabled" {
         cfg,
         "/tmp/relay-9225.log",
     )
-    assert plist.contains("<string>--no-group</string>")
+    assert plist.contains("<string>--group</string>")
+    assert plist.contains("<string>--allow-focus</string>")
     assert !plist.contains("--group-title")
     assert !plist.contains("--group-color")
 }
@@ -78,6 +92,7 @@ test "render_launchd_plist includes custom --group-title, --group-color, and -v"
         cfg,
         "/tmp/relay-9226.log",
     )
+    assert plist.contains("<string>--group</string>")
     assert plist.contains("<string>--group-title</string>\n    <string>Ops &amp; &lt;Dev&gt;</string>")
     assert plist.contains("<string>--group-color</string>\n    <string>purple</string>")
     assert plist.contains("<string>-v</string>")
@@ -119,19 +134,21 @@ test "render_launchd_plist places token only in EnvironmentVariables and XML-esc
     assert plist.contains("<key>StandardErrorPath</key>\n  <string>/Users/O&apos;Brien &amp; Co/.t3-relay/relay-9333.log</string>")
 }
 
-test "SavedConfig JSON round-trip preserves port, token, and group settings" {
+test "SavedConfig JSON round-trip preserves port, token, group, and background settings" {
     let cfg = t3_relay.daemon.SavedConfig {
         port: .Some(9333),
         token: .Some("tok-123"),
-        group_enabled: .Some(false),
+        group_enabled: .Some(true),
         group_title: .Some("dev"),
         group_color: .Some("blue"),
+        background_mode: .Some(false),
     }
     let encoded = t3_relay.daemon.encode_config_json(cfg)
     let parsed = t3_relay.daemon.parse_config_json(encoded)
     assert parsed.port is .Some(p) && p == 9333
     assert parsed.token is .Some(t) && t == "tok-123"
-    assert parsed.group_enabled is .Some(g) && !g
+    assert parsed.group_enabled is .Some(g) && g
     assert parsed.group_title is .Some(gt) && gt == "dev"
     assert parsed.group_color is .Some(gc) && gc == "blue"
+    assert parsed.background_mode is .Some(bg) && !bg
 }

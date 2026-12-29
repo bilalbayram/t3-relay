@@ -13,7 +13,11 @@ struct Harness {
 
 fn Harness.new(group: Option<t3_relay.protocol.GroupConfig>) -> Harness {
     Harness {
-        bridge: t3_relay.bridge.RelayBridge.new(group),
+        bridge: t3_relay.bridge.RelayBridge.new(t3_relay.bridge.BridgeConfig {
+            group: group.clone(),
+            background_mode: true,
+            idle_detach_ms: 0,
+        }),
         ext_messages: [],
         cdp_messages: Map.new(),
         acked_rpcs: Set.new(),
@@ -467,4 +471,330 @@ test "discarded attach error does not permanently ban a sleeping tab" {
     assert h.bridge.eligible_tab_count() == 1
     h.send_cdp(conn, r#"{"id":2,"method":"Target.attachToTarget","params":{"targetId":"PAGE30","flatten":true}}"#)
     assert h.rpcs_of("attach").len() == 2
+}
+
+test "background mode opens tabs with background:true and intercepts Page.bringToFront and Target.activateTarget" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(1, "https://one.example/", false, -1)},${tab_json(2, "https://two.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+
+    // Target.createTarget defaults to background:true in background mode.
+    h.send_cdp(conn, r#"{"id":10,"method":"Target.createTarget","params":{"url":"https://bg.example/"}}"#)
+    let creates = h.rpcs_of("createTab")
+    assert creates.len() == 1
+    assert creates[0].contains("\"background\":true")
+
+    // Explicit background:false overrides default.
+    h.send_cdp(conn, r#"{"id":11,"method":"Target.createTarget","params":{"url":"https://fg.example/","background":false}}"#)
+    let creates2 = h.rpcs_of("createTab")
+    assert creates2.len() == 2
+    assert creates2[1].contains("\"background\":false")
+
+    // Page.bringToFront in background mode never forwards bringToFront; it unfreezes + emulates focus.
+    let s1 = h.attach_page(1, conn, 1)
+    let _s2 = h.attach_page(1, conn, 2)
+    h.send_cdp(conn, "{\"id\":20,\"sessionId\":\"$s1\",\"method\":\"Page.bringToFront\"}")
+    let sends = h.rpcs_of("send")
+    assert !sends.is_empty()
+    let saw_bring = false
+    let saw_active_1 = false
+    let saw_emul_on_1 = false
+    for s in sends {
+        if s.contains("Page.bringToFront") { saw_bring = true }
+        if s.contains("\"tabId\":1") && s.contains("Page.setWebLifecycleState") { saw_active_1 = true }
+        if s.contains("\"tabId\":1") && s.contains("Emulation.setFocusEmulationEnabled") && s.contains("\"enabled\":true") { saw_emul_on_1 = true }
+    }
+    assert !saw_bring
+    assert saw_active_1
+    assert saw_emul_on_1
+    // Acknowledge focus emulation so tab 1 becomes the confirmed focus-emulated tab.
+    h.ack_op(1, "send", "{}")
+
+    // Target.activateTarget without forceFocus never calls activateTab, switches focus emulation from tab 1 -> tab 2.
+    h.send_cdp(conn, r#"{"id":21,"method":"Target.activateTarget","params":{"targetId":"PAGE2"}}"#)
+    assert h.rpcs_of("activateTab").is_empty()
+    let sends2 = h.rpcs_of("send")
+    let saw_emul_off_1 = false
+    let saw_emul_on_2 = false
+    for s in sends2 {
+        if s.contains("\"tabId\":1") && s.contains("Emulation.setFocusEmulationEnabled") && s.contains("\"enabled\":false") { saw_emul_off_1 = true }
+        if s.contains("\"tabId\":2") && s.contains("Emulation.setFocusEmulationEnabled") && s.contains("\"enabled\":true") { saw_emul_on_2 = true }
+    }
+    assert saw_emul_off_1
+    assert saw_emul_on_2
+    h.ack_op(1, "send", "{}")
+    let .Some(msgs_act) = h.cdp_messages.get_view(conn) else { assert false; return }
+    let saw_emulated_reply = false
+    for m in msgs_act.view_of() {
+        if m.contains("\"id\":21") && m.contains("\"mode\":\"emulated\"") { saw_emulated_reply = true }
+    }
+    assert saw_emulated_reply
+
+    // Explicit forceFocus:true with focusWindow:false DOES emit activateTab RPC.
+    h.send_cdp(conn, r#"{"id":22,"method":"Target.activateTarget","params":{"targetId":"PAGE2","forceFocus":true,"focusWindow":false}}"#)
+    let acts = h.rpcs_of("activateTab")
+    assert acts.len() == 1
+    assert acts[0].contains("\"tabId\":2")
+    assert acts[0].contains("\"focusWindow\":false")
+}
+
+test "background screenshot on inactive tab emits unfreeze and focus emulation before Page.captureScreenshot" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(7, "https://bg-shot.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    let s7 = h.attach_page(1, conn, 7)
+    h.send_cdp(conn, "{\"id\":30,\"sessionId\":\"$s7\",\"method\":\"Page.captureScreenshot\",\"params\":{\"format\":\"png\"}}")
+    let sends = h.rpcs_of("send")
+    assert sends.len() == 3
+    assert sends[0].contains("Page.setWebLifecycleState")
+    assert sends[1].contains("Emulation.setFocusEmulationEnabled") && sends[1].contains("\"enabled\":true")
+    assert sends[2].contains("Page.captureScreenshot")
+}
+
+test "Target.detachFromTarget clears focus emulation and obeys idle soft-detach TTL" {
+    let h = Harness {
+        bridge: t3_relay.bridge.RelayBridge.new(t3_relay.bridge.BridgeConfig {
+            group: .None,
+            background_mode: true,
+            idle_detach_ms: 30_000,
+        }),
+        ext_messages: [],
+        cdp_messages: Map.new(),
+        acked_rpcs: Set.new(),
+        now_ms: 1_000,
+        msg_seq: 100,
+    }
+    let tabs = "[${tab_json(5, "https://idle.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    let s5 = h.attach_page(1, conn, 5)
+    h.send_cdp(conn, "{\"id\":40,\"sessionId\":\"$s5\",\"method\":\"Page.bringToFront\"}")
+    h.ack_op(1, "send", "{}")
+
+    // Detaching last session immediately clears focus emulation, but holds debugger warm for 30s.
+    h.send_cdp(conn, "{\"id\":41,\"method\":\"Target.detachFromTarget\",\"params\":{\"sessionId\":\"$s5\"}}")
+    assert h.rpcs_of("detach").is_empty()
+    let saw_emul_off = false
+    for s in h.rpcs_of("send") {
+        if s.contains("Emulation.setFocusEmulationEnabled") && s.contains("\"enabled\":false") {
+            saw_emul_off = true
+        }
+    }
+    assert saw_emul_off
+
+    // Before TTL expires, tick does NOT detach.
+    let a1: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.tick(h.now_ms + 29_999, mut a1)
+    h.drain(move a1)
+    assert h.rpcs_of("detach").is_empty()
+
+    // Once TTL expires, tick emits detach RPC!
+    let a2: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.tick(h.now_ms + 30_000, mut a2)
+    h.drain(move a2)
+    assert h.rpcs_of("detach").len() == 1
+}
+
+test "debugger-free T3.* scripting commands run without attach and surface CSP fallback with -32001" {
+    let h = Harness.new(.None)
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_connected(1, mut actions)
+    let tabs = "[${tab_json(8, "https://script.example/", false, -1)}]"
+    let hello = "{\"t\":\"hello\",\"userAgent\":\"ua\",\"browserVersion\":\"Chrome/159.0.0.0\",\"tabs\":$tabs,\"attachedTabIds\":[],\"capabilities\":[\"background\",\"scripting\"]}"
+    h.bridge.ext_message(1, hello, h.now_ms, mut actions)
+    h.drain(move actions)
+    assert h.bridge.has_scripting()
+
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":50,"method":"T3.snapshot","params":{"targetId":"PAGE8","wake":true}}"#)
+    assert h.rpcs_of("attach").is_empty()
+    assert h.rpcs_of("snapshotTab").len() == 1
+    h.ack_op(1, "snapshotTab", r#"{"result":{"url":"https://script.example/","title":"Hi","text":"Body","elements":[]}}"#)
+
+    // CSP fallback on T3.eval returns dedicated -32001 error code without attaching.
+    h.send_cdp(conn, r#"{"id":51,"method":"T3.eval","params":{"targetId":"PAGE8","expression":"1+1","awaitPromise":false}}"#)
+    assert h.rpcs_of("evalTab").len() == 1
+    h.ack_op(1, "evalTab", r#"{"fallback":true,"reason":"Refused to evaluate a string as JavaScript (unsafe-eval)"}"#)
+    let .Some(msgs) = h.cdp_messages.get_view(conn) else { assert false; return }
+    let saw_fallback = false
+    for m in msgs.view_of() {
+        if m.contains("\"id\":51") && m.contains("-32001") {
+            saw_fallback = true
+        }
+    }
+    assert saw_fallback
+    assert h.rpcs_of("attach").is_empty()
+}
+
+test "stateful raw CDP commands (Fetch.enable) bypass idle TTL and detach immediately on disconnect" {
+    let h = Harness {
+        bridge: t3_relay.bridge.RelayBridge.new(t3_relay.bridge.BridgeConfig {
+            group: .None,
+            background_mode: true,
+            idle_detach_ms: 30_000,
+        }),
+        ext_messages: [],
+        cdp_messages: Map.new(),
+        acked_rpcs: Set.new(),
+        now_ms: 1_000,
+        msg_seq: 100,
+    }
+    let tabs = "[${tab_json(6, "https://fetch.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    let s6 = h.attach_page(1, conn, 6)
+    h.send_cdp(conn, "{\"id\":60,\"sessionId\":\"$s6\",\"method\":\"Fetch.enable\",\"params\":{}}")
+    h.ack_op(1, "send", "{}")
+    let a: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(conn, h.now_ms, mut a)
+    h.drain(move a)
+    // Must detach immediately rather than waiting 30s with intercepted requests hanging.
+    assert h.rpcs_of("detach").len() == 1
+}
+
+test "disconnect during in-flight attach and reattach during pending detach reconcile cleanly" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(9, "https://race.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let c1 = h.connect_cdp()
+    h.send_cdp(c1, r#"{"id":70,"method":"Target.attachToTarget","params":{"targetId":"PAGE9","flatten":true}}"#)
+    assert h.rpcs_of("attach").len() == 1
+    // Client disconnects BEFORE extension replies to attach.
+    let a_close: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(c1, h.now_ms, mut a_close)
+    h.drain(move a_close)
+    // Extension now finishes attach -> bridge must immediately emit detach so attachment does not leak!
+    h.ack_op(1, "attach", "{}")
+    assert h.rpcs_of("detach").len() == 1
+
+    // While detach is still in flight (not yet acked), c2 requests attach -> must queue, NOT overlap!
+    let c2 = h.connect_cdp()
+    h.send_cdp(c2, r#"{"id":71,"method":"Target.attachToTarget","params":{"targetId":"PAGE9","flatten":true}}"#)
+    assert h.rpcs_of("attach").len() == 1
+    // Now extension confirms detach -> queued attach immediately starts!
+    h.ack_op(1, "detach", "{}")
+    assert h.rpcs_of("attach").len() == 2
+    h.ack_op(1, "attach", "{}")
+    assert h.session_for_cmd(c2, 71).is_some()
+}
+
+test "unattached Target.activateTarget reports skipped and rejected focus emulation does not poison state" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(11, "https://skip.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":80,"method":"Target.activateTarget","params":{"targetId":"PAGE11"}}"#)
+    let .Some(msgs) = h.cdp_messages.get_view(conn) else { assert false; return }
+    let saw_skipped = false
+    for m in msgs.view_of() {
+        if m.contains("\"id\":80") && m.contains("\"mode\":\"skipped\"") { saw_skipped = true }
+    }
+    assert saw_skipped
+
+    // Attach tab 11, reject Page.bringToFront's Emulation.setFocusEmulationEnabled, and verify
+    // subsequent Page.captureScreenshot STILL tries to enable focus emulation.
+    let s11 = h.attach_page(1, conn, 11)
+    h.send_cdp(conn, "{\"id\":81,\"sessionId\":\"$s11\",\"method\":\"Page.bringToFront\"}")
+    let sends = h.rpcs_of("send")
+    // Fail the Emulation.setFocusEmulationEnabled RPC.
+    for raw in sends {
+        if raw.contains("Emulation.setFocusEmulationEnabled") {
+            let id = std.json.Cursor.new(raw).field("id")?.as_u64()?
+            let _ = h.acked_rpcs.insert(id)
+            h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$id,\"ok\":false,\"error\":\"emulation rejected\"}")
+        }
+    }
+    let before = h.rpcs_of("send").len()
+    h.send_cdp(conn, "{\"id\":82,\"sessionId\":\"$s11\",\"method\":\"Page.captureScreenshot\"}")
+    let after_sends = h.rpcs_of("send")
+    let retried_emul = false
+    for i in before..after_sends.len() {
+        if after_sends[i].contains("Emulation.setFocusEmulationEnabled") { retried_emul = true }
+    }
+    assert retried_emul
+}
+
+test "tabUpdated active:true clears sibling active tab in same window and reconnect reconciles attachments" {
+    let h = Harness.new(.None)
+    let t1 = r#"{"tabId":1,"url":"https://a.example/","title":"A","active":true,"windowId":10,"pinned":false,"groupId":-1}"#
+    let t2 = r#"{"tabId":2,"url":"https://b.example/","title":"B","active":false,"windowId":10,"pinned":false,"groupId":-1}"#
+    h.connect_ext(1, "[$t1,$t2]")
+    // User switches to tab 2 -> tab 1 must become active:false!
+    h.send_ext(1, r#"{"t":"tabUpdated","tab":{"tabId":2,"url":"https://b.example/","title":"B","active":true,"windowId":10,"pinned":false,"groupId":-1}}"#)
+    let list_json = h.bridge.list_targets_json()
+    assert list_json.contains("\"id\":\"PAGE1\",\"type\":\"page\",\"title\":\"A\",\"url\":\"https://a.example/\",\"active\":false")
+    assert list_json.contains("\"id\":\"PAGE2\",\"type\":\"page\",\"title\":\"B\",\"url\":\"https://b.example/\",\"active\":true")
+
+    // Reconnect with an orphan attached tab (no session holders) -> must detach it!
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_connected(2, mut actions)
+    let hello2 = "{\"t\":\"hello\",\"userAgent\":\"ua\",\"browserVersion\":\"Chrome/159.0.0.0\",\"tabs\":[$t1,$t2],\"attachedTabIds\":[1],\"capabilities\":[\"background\"]}"
+    h.bridge.ext_message(2, hello2, h.now_ms, mut actions)
+    h.drain(move actions)
+    let detaches = h.rpcs_of("detach")
+    assert detaches.len() == 1 && detaches[0].contains("\"tabId\":1")
+}
+
+test "ambiguous detach failure schedules retry, socket replace does not ban tab, and late focus ACK self-clears" {
+    let h = Harness {
+        bridge: t3_relay.bridge.RelayBridge.new(t3_relay.bridge.BridgeConfig {
+            group: .None,
+            background_mode: true,
+            idle_detach_ms: 0,
+        }),
+        ext_messages: [],
+        cdp_messages: Map.new(),
+        acked_rpcs: Set.new(),
+        now_ms: 1_000,
+        msg_seq: 100,
+    }
+    let tabs = "[${tab_json(15, "https://retry.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    let s15 = h.attach_page(1, conn, 15)
+
+    // Send Page.bringToFront, then immediately detach session BEFORE enable ACK arrives.
+    h.send_cdp(conn, "{\"id\":90,\"sessionId\":\"$s15\",\"method\":\"Page.bringToFront\"}")
+    let enable_id: u64 = 0
+    for raw in h.rpcs_of("send") {
+        if raw.contains("Emulation.setFocusEmulationEnabled") && raw.contains("\"enabled\":true") {
+            enable_id = std.json.Cursor.new(raw).field("id")?.as_u64()?
+        }
+    }
+    assert enable_id > 0
+
+    // Detach session -> starts detach RPC. Fail detach with ambiguous error -> must schedule 5s retry!
+    h.send_cdp(conn, "{\"id\":91,\"method\":\"Target.detachFromTarget\",\"params\":{\"sessionId\":\"$s15\"}}")
+    let detaches = h.rpcs_of("detach")
+    assert detaches.len() == 1
+    let det_id = std.json.Cursor.new(detaches[0]).field("id")?.as_u64()?
+    let _ = h.acked_rpcs.insert(det_id)
+    h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$det_id,\"ok\":false,\"error\":\"temporary busy\"}")
+
+    // Late enable ACK arrives while tab has 0 session holders -> must immediately emit disable!
+    let _ = h.acked_rpcs.insert(enable_id)
+    h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$enable_id,\"ok\":true,\"result\":{}}")
+    let saw_cleanup_disable = false
+    for raw in h.rpcs_of("send") {
+        if raw.contains("Emulation.setFocusEmulationEnabled") && raw.contains("\"enabled\":false") {
+            saw_cleanup_disable = true
+        }
+    }
+    assert saw_cleanup_disable
+
+    // After 5s backoff, tick retries detach!
+    let a_retry: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.tick(h.now_ms + 5_000, mut a_retry)
+    h.drain(move a_retry)
+    assert h.rpcs_of("detach").len() == 2
+    h.ack_op(1, "detach", "{}")
+
+    // Start an attach, then replace extension socket mid-attach -> tab 15 MUST NOT be banned!
+    h.send_cdp(conn, r#"{"id":92,"method":"Target.attachToTarget","params":{"targetId":"PAGE15","flatten":true}}"#)
+    let a_rep: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_connected(2, mut a_rep)
+    h.drain(move a_rep)
+    assert h.bridge.eligible_tab_count() == 1
 }

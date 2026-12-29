@@ -13,6 +13,7 @@ namespace t3_relay.cdp_client
 
 const HANDSHAKE_TIMEOUT_MS: u64 = 5_000
 const DEFAULT_CMD_TIMEOUT_MS: u64 = 25_000
+const PREPARE_BG_BUDGET_MS: u64 = 2_500
 const CLOSE_FLUSH_TIMEOUT_MS: u64 = 250
 const POLL_SLICE_NS: u64 = 200_000_000
 const CONN_POLL_TOKEN: u64 = 1
@@ -20,6 +21,36 @@ const CONN_POLL_TOKEN: u64 = 1
 /// Error returned by CDP client operations.
 pub struct ClientError {
     pub message: str,
+    pub code: i64 = 0,
+}
+
+/// Focus behavior for `activate_tab`.
+@derive(Copy)
+pub struct ActivateOpts {
+    pub force_focus: bool = true,
+    pub focus_window: bool = true,
+}
+
+/// Result of `activate_tab`, including whether OS focus, emulated focus, or skip occurred.
+pub struct ActivateResult {
+    pub tab: TabEntry,
+    pub mode: str,
+    pub reason: Option<str>,
+}
+
+/// Optional page interaction behavior for `click_selector`.
+@derive(Copy)
+pub struct ClickOpts {
+    pub scroll: bool = false,
+    pub focus: bool = false,
+}
+
+/// Optional page interaction behavior for `type_selector`.
+@derive(Copy)
+pub struct TypeOpts {
+    pub clear_first: bool = true,
+    pub scroll: bool = false,
+    pub focus: bool = false,
 }
 
 /// Summary of an eligible browser tab returned by `/json/list`.
@@ -695,10 +726,20 @@ priv fn CdpConn.send_command(
     session_id: Option<str>,
     params_raw: Option<str>,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    conn.send_command_with_timeout(method, session_id, params_raw, DEFAULT_CMD_TIMEOUT_MS)?
+}
+
+priv fn CdpConn.send_command_with_timeout(
+    mut conn: CdpConn,
+    method: str,
+    session_id: Option<str>,
+    params_raw: Option<str>,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
     conn.next_id += 1
     let cmd_id = conn.next_id
     let req = encode_cdp_request(cmd_id, method, session_id, params_raw)
-    let deadline = now_ms() + DEFAULT_CMD_TIMEOUT_MS
+    let deadline = now_ms() + timeout_ms
     conn.send_frame(t3_relay.ws.OP_TEXT, req, deadline)?
 
     loop {
@@ -734,16 +775,16 @@ priv fn CdpConn.send_command(
                         }
                         if got_id is .Some(id) {
                             if id == cmd_id {
-                                let err_msg: Option<str> = try {
+                                let err_info: Option<(i64, str)> = try {
                                     match root.opt_field("error")? {
-                                        .Some(ec) => .Some(ec.str_or("message", "CDP error")?),
+                                        .Some(ec) => .Some((ec.i64_or("code", 0)?, ec.str_or("message", "CDP error")?)),
                                         .None => .None,
                                     }
                                 } catch {
                                     std.json.Bad { .. } => .None,
                                 }
-                                if err_msg is .Some(msg) {
-                                    fail ClientError { message: "CDP $method failed: $msg" }
+                                if err_info is .Some((code, msg)) {
+                                    fail ClientError { message: "CDP $method failed: $msg", code }
                                 }
                                 let result_str: str = try {
                                     match root.opt_field("result")? {
@@ -849,7 +890,8 @@ priv fn eval_js_on_session(
         std.json.Bad { .. } => .None,
     }
     if exc_msg is .Some(msg) {
-        fail ClientError { message: msg }
+        let formatted = if msg.starts_with("JS exception:") { msg } else { "JS exception: $msg" }
+        fail ClientError { message: formatted }
     }
 
     let out: str = try {
@@ -874,16 +916,119 @@ priv fn eval_js_on_session(
 
 // ---- High-level public CDP actions ------------------------------------------
 
+priv fn is_fallback_debugger_err(err: ClientError) -> bool {
+    err.code == t3_relay.bridge.CDP_ERROR_FALLBACK_DEBUGGER
+        || err.code == t3_relay.bridge.CDP_ERROR_METHOD_NOT_FOUND
+}
+
+priv fn is_transport_failure(err: ClientError) -> bool {
+    if err.code != 0 { return false }
+    let m = t3_relay.ws.ascii_lower(err.message)
+    m.contains("closed websocket")
+        || m.contains("closed socket")
+        || m.contains("protocol error")
+        || m.contains("failed reading")
+        || m.contains("failed writing")
+        || m.contains("poll wait failed")
+}
+
+priv fn extract_result_field(raw: str, context: str) -> str fails { ClientError } {
+    let root = std.json.Cursor.new(raw)
+    let got: Option<str> = try {
+        match root.opt_field("result")? {
+            .Some(rc) => .Some(t3_relay.protocol.cursor_raw_str(rc)?),
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => fail ClientError { message: "malformed JSON from $context" },
+    }
+    match got {
+        .Some(v) => v,
+        .None => fail ClientError { message: "$context response missing 'result'" },
+    }
+}
+
+/// Ensures a debugger-attached background tab is unfrozen (fixes Helium's
+/// `kInfiniteTabsFreezing`) and focus-emulated (overrides macOS occlusion &
+/// Viz undrawn-frame throttling) within a bounded shared budget (`PREPARE_BG_BUDGET_MS`).
+/// Propagates socket/transport failures while ignoring benign method-unsupported errors.
+priv fn prepare_background_session(
+    mut conn: CdpConn,
+    session_id: str,
+    tab_active: bool,
+    settle_frame: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let deadline = now_ms() + PREPARE_BG_BUDGET_MS
+    let rem1 = if now_ms() < deadline { deadline - now_ms() } else { 0 }
+    if rem1 == 0 { return }
+    try {
+        let _ = conn.send_command_with_timeout(
+            "Page.setWebLifecycleState",
+            .Some(session_id.clone()),
+            .Some(r#"{"state":"active"}"#),
+            rem1,
+        )?
+    } catch {
+        err => {
+            if is_transport_failure(err) { fail err }
+        },
+    }
+    if !tab_active {
+        let rem2 = if now_ms() < deadline { deadline - now_ms() } else { 0 }
+        if rem2 == 0 { return }
+        try {
+            let _ = conn.send_command_with_timeout(
+                "Emulation.setFocusEmulationEnabled",
+                .Some(session_id.clone()),
+                .Some(r#"{"enabled":true}"#),
+                rem2,
+            )?
+        } catch {
+            err => {
+                if is_transport_failure(err) { fail err }
+            },
+        }
+        if settle_frame {
+            let rem3 = if now_ms() < deadline { deadline - now_ms() } else { 0 }
+            if rem3 == 0 { return }
+            let settle_expr = r#"new Promise(r => { const t = setTimeout(r, 120); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); r(); })); })"#
+            let params = std.bytes.Bytes.with_capacity(96 + settle_expr.len())
+            params.push_str(r#"{"expression":"#)
+            std.json.push_str(mut params, settle_expr)
+            params.push_str(r#","returnByValue":true,"awaitPromise":true}"#)
+            try {
+                let _ = conn.send_command_with_timeout(
+                    "Runtime.evaluate",
+                    .Some(session_id.clone()),
+                    .Some(finish_json(move params)),
+                    rem3,
+                )?
+            } catch {
+                err => {
+                    if is_transport_failure(err) { fail err }
+                },
+            }
+        }
+    }
+}
+
 /// Opens a new browser tab at `url` (defaults to `about:blank`) and returns its `targetId`.
+/// Opens in the background (`active: false`) by default so it never steals tab/window focus.
 pub fn open_tab(
     port: u16,
     url: str,
+    background: bool = true,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let conn = CdpConn.connect(port)?
     let target_id = try {
         let target_url = if url.is_empty() { "about:blank" } else { url }
-        let params = encode_kv1_str("url", target_url)
-        let raw = conn.send_command("Target.createTarget", .None, .Some(params))?
+        let params = std.bytes.Bytes.with_capacity(96 + target_url.len())
+        params.push_str(r#"{"url":"#)
+        std.json.push_str(mut params, target_url)
+        params.push_str(r#","background":"#)
+        params.push_str(if background { "true" } else { "false" })
+        params.push_byte('}')
+        let raw = conn.send_command("Target.createTarget", .None, .Some(finish_json(move params)))?
         parse_required_str(raw, "targetId", "Target.createTarget")?
     } catch {
         err => {
@@ -915,16 +1060,26 @@ pub fn close_tab(
     tab.id
 }
 
-/// Resolves `target`, focuses/activates it via `Target.activateTarget`, and returns its `TabEntry`.
+/// Resolves `target` and activates it via `Target.activateTarget`.
+/// When `opts.force_focus` is false in background mode, emulates focus if attached
+/// or reports `"skipped"` without interrupting the screen.
 pub fn activate_tab(
     port: u16,
     target: str,
-) -> TabEntry needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    opts: ActivateOpts = ActivateOpts {},
+) -> ActivateResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let tab = resolve_tab(port, target)?
     let conn = CdpConn.connect(port)?
-    try {
-        let params = encode_kv1_str("targetId", tab.id)
-        let _ = conn.send_command("Target.activateTarget", .None, .Some(params))?
+    let raw = try {
+        let params = std.bytes.Bytes.with_capacity(96 + tab.id.len())
+        params.push_str(r#"{"targetId":"#)
+        std.json.push_str(mut params, tab.id)
+        params.push_str(r#","forceFocus":"#)
+        params.push_str(if opts.force_focus { "true" } else { "false" })
+        params.push_str(r#","focusWindow":"#)
+        params.push_str(if opts.focus_window { "true" } else { "false" })
+        params.push_byte('}')
+        conn.send_command("Target.activateTarget", .None, .Some(finish_json(move params)))?
     } catch {
         err => {
             conn.close()
@@ -932,10 +1087,18 @@ pub fn activate_tab(
         },
     }
     conn.close()
-    tab
+    // Legacy daemons without background mode return `{}` after actually focusing the tab/window.
+    let (mode, reason): (str, Option<str>) = try {
+        let root = std.json.Cursor.new(raw)
+        (root.str_or("mode", "focused")?, root.opt_str("reason")?)
+    } catch {
+        std.json.Bad { .. } => ("focused", .None),
+    }
+    ActivateResult { tab, mode, reason }
 }
 
-/// Attaches and claims `target`, calls `Page.enable` + `Page.navigate`, and returns the raw JSON result.
+/// Navigates `target` to `url`. Prefers the debugger-free `T3.navigate` (`chrome.tabs.update`)
+/// path so no Chrome debugger banner appears, falling back to CDP `Page.navigate` when needed.
 pub fn navigate_tab(
     port: u16,
     target: str,
@@ -943,8 +1106,31 @@ pub fn navigate_tab(
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let tab = resolve_tab(port, target)?
     let conn = CdpConn.connect(port)?
+    let nav_params = std.bytes.Bytes.with_capacity(96 + tab.id.len() + url.len())
+    nav_params.push_str(r#"{"targetId":"#)
+    std.json.push_str(mut nav_params, tab.id)
+    nav_params.push_str(r#","url":"#)
+    std.json.push_str(mut nav_params, url)
+    nav_params.push_byte('}')
+    let direct: Option<str> = try {
+        .Some(conn.send_command("T3.navigate", .None, .Some(finish_json(move nav_params)))?)
+    } catch {
+        err => {
+            if is_fallback_debugger_err(err) {
+                .None
+            } else {
+                conn.close()
+                fail err
+            }
+        },
+    }
+    if direct is .Some(res) {
+        conn.close()
+        return res
+    }
+
     let sid = try {
-        attach_tab(mut conn, tab.id, true)?
+        attach_tab(mut conn, tab.id, false)?
     } catch {
         err => {
             conn.close()
@@ -967,9 +1153,9 @@ pub fn navigate_tab(
     res
 }
 
-/// Evaluates `expression` in `target` via `Runtime.evaluate` (`returnByValue: true`).
-/// Fails with the exception message if `exceptionDetails` is returned; otherwise returns
-/// the JSON representation of `result.value`, `result.description`, or `"undefined"`.
+/// Evaluates `expression` in `target`. Prefers the debugger-free `T3.eval` (`chrome.scripting`
+/// MAIN world) path and automatically falls back to `chrome.debugger` `Runtime.evaluate` when
+/// blocked by strict page CSP (`unsafe-eval` / Trusted Types) or unsupported by the extension.
 pub fn eval_js(
     port: u16,
     target: str,
@@ -978,6 +1164,32 @@ pub fn eval_js(
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let tab = resolve_tab(port, target)?
     let conn = CdpConn.connect(port)?
+    let direct_params = std.bytes.Bytes.with_capacity(128 + tab.id.len() + expression.len())
+    direct_params.push_str(r#"{"targetId":"#)
+    std.json.push_str(mut direct_params, tab.id)
+    direct_params.push_str(r#","expression":"#)
+    std.json.push_str(mut direct_params, expression)
+    direct_params.push_str(r#","awaitPromise":"#)
+    direct_params.push_str(if await_promise { "true" } else { "false" })
+    direct_params.push_str(r#","wake":true}"#)
+    let direct: Option<str> = try {
+        let raw = conn.send_command("T3.eval", .None, .Some(finish_json(move direct_params)))?
+        .Some(parse_required_str(raw, "valueJson", "T3.eval")?)
+    } catch {
+        err => {
+            if is_fallback_debugger_err(err) {
+                .None
+            } else {
+                conn.close()
+                fail err
+            }
+        },
+    }
+    if direct is .Some(val) {
+        conn.close()
+        return val
+    }
+
     let sid = try {
         attach_tab(mut conn, tab.id, false)?
     } catch {
@@ -987,6 +1199,7 @@ pub fn eval_js(
         },
     }
     let out = try {
+        prepare_background_session(mut conn, sid, tab.active, false)?
         eval_js_on_session(mut conn, sid, expression, await_promise)?
     } catch {
         err => {
@@ -1001,6 +1214,8 @@ pub fn eval_js(
 }
 
 /// Captures a screenshot of `target` in `"png"` or `"jpeg"` format and returns `(base64_data, mime_type)`.
+/// For inactive/background tabs, unfreezes the page and enables focus emulation + a bounded frame settle
+/// so Chromium/Helium composites a fresh surface without stealing focus.
 pub fn screenshot_base64(
     port: u16,
     target: str,
@@ -1027,6 +1242,7 @@ pub fn screenshot_base64(
         },
     }
     let data = try {
+        prepare_background_session(mut conn, sid, tab.active, true)?
         let params = std.bytes.Bytes.with_capacity(64)
         params.push_str(r#"{"format":"#)
         std.json.push_str(mut params, cdp_fmt)
@@ -1112,7 +1328,9 @@ const SNAPSHOT_JS: str = r##"(() => {
     if (!visible(el)) continue;
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute("role") || "";
-    const label = clean(el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.value || el.getAttribute("title") || "", 120);
+    const inputType = tag === "input" ? String(el.type || "").toLowerCase() : "";
+    const safeVal = (inputType === "password" || inputType === "hidden") ? "" : (el.value || "");
+    const label = clean(el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || safeVal || el.getAttribute("title") || "", 120);
     const entry = { tag, role, text: label, selector: cssSelector(el) };
     if (tag === "a" && el.href) entry.href = el.href;
     if ((tag === "input" || tag === "button") && el.type) entry.type = el.type;
@@ -1123,37 +1341,116 @@ const SNAPSHOT_JS: str = r##"(() => {
 })()"##
 
 /// Evaluates a read-only DOM snapshot script in `target` and returns JSON containing
-/// `{ url, title, text, elements }` (page text truncated to ~8000 chars and up to 60
-/// visible interactive elements with tag, role, text, selector, and href/type).
+/// `{ url, title, text, elements }`. Prefers the debugger-free `T3.snapshot` (`chrome.scripting`
+/// ISOLATED world) path and falls back to `chrome.debugger` if unavailable.
 pub fn snapshot_tab(
     port: u16,
     target: str,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
-    eval_js(port, target, SNAPSHOT_JS, false)?
-}
-
-/// Finds an element in `target` by CSS `selector`, scrolls it into view, focuses and
-/// clicks it, returning JSON `{"clicked":true,"tag":...,"text":...}` or failing if not found.
-pub fn click_selector(
-    port: u16,
-    target: str,
-    selector: str,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let tab = resolve_tab(port, target)?
     let conn = CdpConn.connect(port)?
+    let direct_params = std.bytes.Bytes.with_capacity(64 + tab.id.len())
+    direct_params.push_str(r#"{"targetId":"#)
+    std.json.push_str(mut direct_params, tab.id)
+    direct_params.push_str(r#","wake":true}"#)
+    let direct: Option<str> = try {
+        let raw = conn.send_command("T3.snapshot", .None, .Some(finish_json(move direct_params)))?
+        .Some(extract_result_field(raw, "T3.snapshot")?)
+    } catch {
+        err => {
+            if is_fallback_debugger_err(err) {
+                .None
+            } else {
+                conn.close()
+                fail err
+            }
+        },
+    }
+    if direct is .Some(snap) {
+        conn.close()
+        return snap
+    }
+
     let sid = try {
-        attach_tab(mut conn, tab.id, true)?
+        attach_tab(mut conn, tab.id, false)?
     } catch {
         err => {
             conn.close()
             fail err
         },
     }
-    let expr = std.bytes.Bytes.with_capacity(384 + selector.len())
+    let out = try {
+        prepare_background_session(mut conn, sid, tab.active, false)?
+        eval_js_on_session(mut conn, sid, SNAPSHOT_JS, false)?
+    } catch {
+        err => {
+            detach_tab(mut conn, sid)
+            conn.close()
+            fail err
+        },
+    }
+    detach_tab(mut conn, sid)
+    conn.close()
+    out
+}
+
+/// Finds an element in `target` by CSS `selector` and clicks it without scrolling or
+/// stealing focus by default (`scroll=false, focus=false`). Prefers debugger-free `T3.click`
+/// (`chrome.scripting` ISOLATED world) with automatic CDP fallback.
+pub fn click_selector(
+    port: u16,
+    target: str,
+    selector: str,
+    opts: ClickOpts = ClickOpts {},
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let tab = resolve_tab(port, target)?
+    let conn = CdpConn.connect(port)?
+    let direct_params = std.bytes.Bytes.with_capacity(128 + tab.id.len() + selector.len())
+    direct_params.push_str(r#"{"targetId":"#)
+    std.json.push_str(mut direct_params, tab.id)
+    direct_params.push_str(r#","selector":"#)
+    std.json.push_str(mut direct_params, selector)
+    direct_params.push_str(r#","scroll":"#)
+    direct_params.push_str(if opts.scroll { "true" } else { "false" })
+    direct_params.push_str(r#","focus":"#)
+    direct_params.push_str(if opts.focus { "true" } else { "false" })
+    direct_params.push_str(r#","wake":true}"#)
+    let direct: Option<str> = try {
+        let raw = conn.send_command("T3.click", .None, .Some(finish_json(move direct_params)))?
+        .Some(extract_result_field(raw, "T3.click")?)
+    } catch {
+        err => {
+            if is_fallback_debugger_err(err) {
+                .None
+            } else {
+                conn.close()
+                fail err
+            }
+        },
+    }
+    if direct is .Some(res) {
+        conn.close()
+        return res
+    }
+
+    let sid = try {
+        attach_tab(mut conn, tab.id, false)?
+    } catch {
+        err => {
+            conn.close()
+            fail err
+        },
+    }
+    let expr = std.bytes.Bytes.with_capacity(480 + selector.len())
     expr.push_str("(() => { const sel = ")
     std.json.push_str(mut expr, selector)
-    expr.push_str(r##"; const el = document.querySelector(sel); if (!el) throw new Error("Element not found: " + sel); el.scrollIntoView({ block: "center", inline: "center" }); if (typeof el.focus === "function") el.focus(); el.click(); const text = String(el.innerText || el.textContent || el.getAttribute("aria-label") || el.value || "").replace(/\s+/g, " ").trim().slice(0, 120); return { clicked: true, tag: el.tagName.toLowerCase(), text }; })()"##)
+    expr.push_str("; const doScroll = ")
+    expr.push_str(if opts.scroll { "true" } else { "false" })
+    expr.push_str("; const doFocus = ")
+    expr.push_str(if opts.focus { "true" } else { "false" })
+    expr.push_str(r##"; const el = document.querySelector(sel); if (!el) throw new Error("Element not found: " + sel); if (doScroll) el.scrollIntoView({ block: "center", inline: "center" }); if (doFocus && typeof el.focus === "function") el.focus({ preventScroll: !doScroll }); el.click(); const tag = el.tagName.toLowerCase(); const inputType = tag === "input" ? String(el.type || "").toLowerCase() : ""; const safeVal = (inputType === "password" || inputType === "hidden") ? "" : (el.value || ""); const text = String(el.innerText || el.textContent || el.getAttribute("aria-label") || safeVal || "").replace(/\s+/g, " ").trim().slice(0, 120); return { clicked: true, tag, text }; })()"##)
     let out = try {
+        prepare_background_session(mut conn, sid, tab.active, false)?
         eval_js_on_session(mut conn, sid, finish_json(move expr), false)?
     } catch {
         err => {
@@ -1167,35 +1464,73 @@ pub fn click_selector(
     out
 }
 
-/// Focuses an element in `target` matching CSS `selector`, sets its value via the native
-/// `HTMLInputElement`/`HTMLTextAreaElement` setter (or `contenteditable` text), and dispatches
-/// bubbling `input` and `change` events so React, Vue, and native inputs update cleanly.
+/// Sets the value of an input/textarea/contenteditable element matching CSS `selector` via
+/// the native setter and dispatches bubbling `input`/`change` events without scrolling or
+/// stealing focus by default (`scroll=false, focus=false`). Prefers debugger-free `T3.type`
+/// (`chrome.scripting` ISOLATED world) with automatic CDP fallback.
 pub fn type_selector(
     port: u16,
     target: str,
     selector: str,
     text: str,
-    clear_first: bool,
+    opts: TypeOpts = TypeOpts {},
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let tab = resolve_tab(port, target)?
     let conn = CdpConn.connect(port)?
+    let direct_params = std.bytes.Bytes.with_capacity(160 + tab.id.len() + selector.len() + text.len())
+    direct_params.push_str(r#"{"targetId":"#)
+    std.json.push_str(mut direct_params, tab.id)
+    direct_params.push_str(r#","selector":"#)
+    std.json.push_str(mut direct_params, selector)
+    direct_params.push_str(r#","text":"#)
+    std.json.push_str(mut direct_params, text)
+    direct_params.push_str(r#","clearFirst":"#)
+    direct_params.push_str(if opts.clear_first { "true" } else { "false" })
+    direct_params.push_str(r#","scroll":"#)
+    direct_params.push_str(if opts.scroll { "true" } else { "false" })
+    direct_params.push_str(r#","focus":"#)
+    direct_params.push_str(if opts.focus { "true" } else { "false" })
+    direct_params.push_str(r#","wake":true}"#)
+    let direct: Option<str> = try {
+        let raw = conn.send_command("T3.type", .None, .Some(finish_json(move direct_params)))?
+        .Some(extract_result_field(raw, "T3.type")?)
+    } catch {
+        err => {
+            if is_fallback_debugger_err(err) {
+                .None
+            } else {
+                conn.close()
+                fail err
+            }
+        },
+    }
+    if direct is .Some(res) {
+        conn.close()
+        return res
+    }
+
     let sid = try {
-        attach_tab(mut conn, tab.id, true)?
+        attach_tab(mut conn, tab.id, false)?
     } catch {
         err => {
             conn.close()
             fail err
         },
     }
-    let expr = std.bytes.Bytes.with_capacity(768 + selector.len() + text.len())
+    let expr = std.bytes.Bytes.with_capacity(820 + selector.len() + text.len())
     expr.push_str("(() => { const sel = ")
     std.json.push_str(mut expr, selector)
     expr.push_str("; const txt = ")
     std.json.push_str(mut expr, text)
     expr.push_str("; const clear = ")
-    expr.push_str(if clear_first { "true" } else { "false" })
-    expr.push_str(r##"; const el = document.querySelector(sel); if (!el) throw new Error("Element not found: " + sel); el.scrollIntoView({ block: "center", inline: "center" }); if (typeof el.focus === "function") el.focus(); const tag = el.tagName.toLowerCase(); if (tag === "input" || tag === "textarea") { const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, "value"); const next = clear ? txt : String(el.value || "") + txt; if (desc && desc.set) { desc.set.call(el, next); } else { el.value = next; } el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return { typed: true, tag, length: next.length }; } if (el.isContentEditable) { const next = clear ? txt : String(el.textContent || "") + txt; el.textContent = next; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return { typed: true, tag, length: next.length }; } throw new Error("Element is not editable: " + tag); })()"##)
+    expr.push_str(if opts.clear_first { "true" } else { "false" })
+    expr.push_str("; const doScroll = ")
+    expr.push_str(if opts.scroll { "true" } else { "false" })
+    expr.push_str("; const doFocus = ")
+    expr.push_str(if opts.focus { "true" } else { "false" })
+    expr.push_str(r##"; const el = document.querySelector(sel); if (!el) throw new Error("Element not found: " + sel); if (doScroll) el.scrollIntoView({ block: "center", inline: "center" }); if (doFocus && typeof el.focus === "function") el.focus({ preventScroll: !doScroll }); const tag = el.tagName.toLowerCase(); if (tag === "input" || tag === "textarea") { const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const desc = Object.getOwnPropertyDescriptor(proto, "value"); const next = clear ? txt : String(el.value || "") + txt; if (desc && desc.set) { desc.set.call(el, next); } else { el.value = next; } el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return { typed: true, tag, length: next.length }; } if (el.isContentEditable) { const next = clear ? txt : String(el.textContent || "") + txt; el.textContent = next; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return { typed: true, tag, length: next.length }; } throw new Error("Element is not editable: " + tag); })()"##)
     let out = try {
+        prepare_background_session(mut conn, sid, tab.active, false)?
         eval_js_on_session(mut conn, sid, finish_json(move expr), false)?
     } catch {
         err => {

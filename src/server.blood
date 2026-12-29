@@ -20,6 +20,7 @@ pub struct ServerConfig {
     pub port: u16,
     pub token: Option<str>,
     pub group: Option<t3_relay.protocol.GroupConfig>,
+    pub background_mode: bool = true,
     pub verbose: bool,
 }
 
@@ -402,10 +403,12 @@ fn handle_http(
             }
             if req.path == "/health" {
                 let r = if rt.bridge.ready() { "true" } else { "false" }
+                let bg = if rt.bridge.is_background_mode() { "true" } else { "false" }
+                let sc = if rt.bridge.has_scripting() { "true" } else { "false" }
                 let tabs = rt.bridge.eligible_tab_count()
                 let discarded = rt.bridge.discarded_tab_count()
                 let body = r#"{"ok":true,"server":"t3-relay","version":"0.1.0","ready":"#
-                let full = "$body$r,\"tabs\":$tabs,\"discarded\":$discarded}"
+                let full = "$body$r,\"tabs\":$tabs,\"discarded\":$discarded,\"background\":$bg,\"scripting\":$sc}"
                 t3_relay.ws.write_http_response(mut c.outbox, 200, "OK", "application/json", full)
                 c.close_after_flush = true
                 return true
@@ -703,7 +706,11 @@ pub fn serve(cfg: ServerConfig) -> u8 needs {
         token: cfg.token.clone(),
         verbose: cfg.verbose,
         socket_seq: 0,
-        bridge: t3_relay.bridge.RelayBridge.new(cfg.group),
+        bridge: t3_relay.bridge.RelayBridge.new(t3_relay.bridge.BridgeConfig {
+            group: cfg.group.clone(),
+            background_mode: cfg.background_mode,
+            idle_detach_ms: t3_relay.bridge.DEFAULT_IDLE_DETACH_MS,
+        }),
         conns: Map.new(),
         ext_fd: .None,
         cdp_fds: Map.new(),

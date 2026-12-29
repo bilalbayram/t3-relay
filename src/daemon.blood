@@ -13,6 +13,7 @@ pub struct StartConfig {
     pub port: u16,
     pub token: Option<str>,
     pub group: Option<t3_relay.protocol.GroupConfig>,
+    pub background_mode: bool = true,
     pub verbose: bool,
 }
 
@@ -76,6 +77,7 @@ priv fn build_serve_args(cfg: StartConfig) -> Vec<str> {
             args.push("--no-group")
         },
         .Some(g) => {
+            args.push("--group")
             if g.title != "t3" {
                 args.push("--group-title")
                 args.push(g.title.clone())
@@ -85,6 +87,11 @@ priv fn build_serve_args(cfg: StartConfig) -> Vec<str> {
                 args.push(g.color.clone())
             }
         },
+    }
+    if cfg.background_mode {
+        args.push("--background")
+    } else {
+        args.push("--allow-focus")
     }
     if cfg.verbose {
         args.push("-v")
@@ -492,6 +499,7 @@ pub struct SavedConfig {
     pub group_enabled: Option<bool> = .None,
     pub group_title: Option<str> = .None,
     pub group_color: Option<str> = .None,
+    pub background_mode: Option<bool> = .None,
 }
 
 /// Path to the user config file (`~/.t3-relay/config.json`).
@@ -531,6 +539,12 @@ pub fn encode_config_json(cfg: SavedConfig) -> str {
         if comma { out.push_byte(',') }
         out.push_str(r#""groupColor":"#)
         std.json.push_str(mut out, gc)
+        comma = true
+    }
+    if cfg.background_mode is .Some(bg) {
+        if comma { out.push_byte(',') }
+        out.push_str(r#""background":"#)
+        out.push_str(if bg { "true" } else { "false" })
     }
     out.push_str("}\n")
     out.into_str_lossy()
@@ -557,7 +571,8 @@ pub fn parse_config_json(raw: str) -> SavedConfig {
             .Some(s) if !s.is_empty() => .Some(s),
             _ => .None,
         }
-        SavedConfig { port, token, group_enabled, group_title, group_color }
+        let background_mode = root.opt_bool("background")?
+        SavedConfig { port, token, group_enabled, group_title, group_color, background_mode }
     } catch {
         std.json.Bad { .. } => SavedConfig {},
     }

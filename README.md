@@ -32,30 +32,30 @@ Once the extension badge turns **`on`**, any CDP client (`ws://127.0.0.1:9224/cd
 ### Server & Lifecycle
 
 ```text
-t3-relay [serve] [-p PORT] [--token SECRET] [--no-group] [--group-title TITLE] [--group-color COLOR] [-v|--verbose]
-t3-relay start [-p PORT] [--token SECRET] [--no-group] [-v|--verbose]
+t3-relay [serve] [-p PORT] [--token SECRET] [--group] [--allow-focus] [-v|--verbose]
+t3-relay start [-p PORT] [--token SECRET] [--group] [--allow-focus] [-v|--verbose]
 t3-relay ensure [-p PORT] [--token SECRET] [--wait MS]
 t3-relay stop [-p PORT]
 t3-relay status [-p PORT] [--json]
 t3-relay doctor [-p PORT] [--json]
 t3-relay tabs [-p PORT] [--json]
-t3-relay config <show|set> [-p PORT] [--token SECRET] [--no-group]
+t3-relay config <show|set> [-p PORT] [--token SECRET] [--group] [--allow-focus]
 t3-relay install [--dir PATH]
-t3-relay service <install|uninstall|status> [-p PORT] [--token SECRET] [--no-group]
+t3-relay service <install|uninstall|status> [-p PORT] [--token SECRET] [--group] [--allow-focus]
 ```
 
 ### Direct Browser & MCP Commands (Zero Node/Puppeteer)
 
 ```text
-t3-relay open <url> [-p PORT] [--json]
+t3-relay open <url> [--foreground] [-p PORT] [--json]
 t3-relay close <target> [-p PORT]
-t3-relay activate <target> [-p PORT]
+t3-relay activate <target> [--no-focus] [-p PORT]
 t3-relay navigate <target> <url> [-p PORT]
 t3-relay eval <target> <js> [-p PORT] [--await]
 t3-relay screenshot <target> [-o PATH] [--jpeg] [--full-page] [-p PORT]
 t3-relay snapshot <target> [-p PORT]
-t3-relay click <target> <selector> [-p PORT]
-t3-relay type <target> <selector> <text> [--append] [-p PORT]
+t3-relay click <target> <selector> [--scroll] [--focus] [-p PORT]
+t3-relay type <target> <selector> <text> [--append] [--scroll] [--focus] [-p PORT]
 t3-relay mcp [-p PORT]
 ```
 
@@ -89,6 +89,17 @@ t3-relay doctor
 Please ask before auto-submitting from an agent, and file issues at:
 - https://github.com/bilalbayram/t3-relay/issues/new?template=bug_report.yml
 - or `gh issue create -R bilalbayram/t3-relay --title "[bug]: ..."`
+
+## Background Mode & Zero Screen Interruption
+
+`t3-relay` runs silently in the background by default so agents never steal window focus, switch active tabs, or churn your tab bar:
+
+- **Background tabs by default:** `open_tab` / `Target.createTarget` opens tabs with `active: false` unless `--foreground` or `background: false` is passed.
+- **No focus stealing:** Downstream `Page.bringToFront` and `Target.activateTarget` are translated into `Page.setWebLifecycleState("active")` + `Emulation.setFocusEmulationEnabled(true)` instead of raising OS windows (pass `forceFocus: true` or run `t3-relay activate <target>` when you intentionally want to bring a tab to the user, e.g. for 2FA/CAPTCHA; pass `--allow-focus` to disable this guard).
+- **Debugger-free hybrid path:** `navigate` (`chrome.tabs.update`), `snapshot`, `click`, `type_text` (`chrome.scripting` ISOLATED world), and non-strict-CSP `eval_js` run **without attaching `chrome.debugger`**, so stock Chrome never shows the `"T3 Browser Relay" started debugging this browser` infobar for common agent loops. Strict-CSP `eval_js`, `screenshot`, and raw `/cdp` clients transparently fall back to `chrome.debugger` with a 30-second idle soft-detach TTL (preventing both attachment leaks and 5-second banner jitter).
+- **Background screenshots & Helium tab freezing:** Before capturing an inactive tab, `t3-relay` unfreezes the page (`Page.setWebLifecycleState("active")` — essential for Helium's `kInfiniteTabsFreezing`) and enables `Emulation.setFocusEmulationEnabled(true)` so Chromium/macOS composites a fresh surface without stealing focus.
+- **Zero tab-strip churn:** Tab grouping is opt-in (`--group`), and `click`/`type` never scroll or move DOM focus unless `--scroll`/`--focus` is requested.
+- **Optional 100% banner-free full CDP on stock Chrome:** Launch Chrome/Helium with `--silent-debugger-extension-api` (`open -a "Google Chrome" --args --silent-debugger-extension-api`) to suppress Chromium's debugger banner even during `screenshot` or Playwright `/cdp` sessions. (Helium already shrinks the warning into a compact location-bar icon by default.)
 
 ## Discarded / Sleeping Tabs
 

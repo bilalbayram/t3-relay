@@ -56,9 +56,9 @@ pub enum Command {
     Doctor { cfg: t3_relay.daemon.StartConfig, json: bool }
     Tabs { cfg: t3_relay.daemon.StartConfig, json: bool, auto_start: bool }
     Stop { port: u16 }
-    Open { cfg: t3_relay.daemon.StartConfig, url: str, json: bool, auto_start: bool }
+    Open { cfg: t3_relay.daemon.StartConfig, url: str, background: bool, json: bool, auto_start: bool }
     Close { cfg: t3_relay.daemon.StartConfig, target: str, auto_start: bool }
-    Activate { cfg: t3_relay.daemon.StartConfig, target: str, auto_start: bool }
+    Activate { cfg: t3_relay.daemon.StartConfig, target: str, focus_window: bool, auto_start: bool }
     Navigate { cfg: t3_relay.daemon.StartConfig, target: str, url: str, auto_start: bool }
     Eval { cfg: t3_relay.daemon.StartConfig, target: str, expression: str, await_promise: bool, auto_start: bool }
     Screenshot {
@@ -70,13 +70,15 @@ pub enum Command {
         auto_start: bool,
     }
     Snapshot { cfg: t3_relay.daemon.StartConfig, target: str, auto_start: bool }
-    Click { cfg: t3_relay.daemon.StartConfig, target: str, selector: str, auto_start: bool }
+    Click { cfg: t3_relay.daemon.StartConfig, target: str, selector: str, scroll: bool, focus: bool, auto_start: bool }
     TypeText {
         cfg: t3_relay.daemon.StartConfig,
         target: str,
         selector: str,
         text: str,
         clear_first: bool,
+        scroll: bool,
+        focus: bool,
         auto_start: bool,
     }
     Mcp { cfg: t3_relay.daemon.StartConfig, auto_start: bool }
@@ -125,12 +127,19 @@ pub fn usage_text() -> str {
     Options:
       -p, --port PORT          Loopback port (default: 9224, env: T3_RELAY_PORT)
       -t, --token SECRET       Shared secret required on /ext?token=... (env: T3_RELAY_TOKEN)
-          --no-group           Do not gather claimed tabs into a Chrome/Helium tab group
-          --group-title TITLE  Tab group title (default: t3)
-          --group-color COLOR  Tab group color (default: cyan)
+          --background         Non-intrusive background mode (default: on; never steals focus)
+          --allow-focus        Allow downstream CDP commands to raise windows/switch tabs
+          --group              Gather claimed tabs into a Chrome/Helium tab group (default: off)
+          --no-group           Disable tab grouping (default)
+          --group-title TITLE  Tab group title when --group is enabled (default: t3)
+          --group-color COLOR  Tab group color when --group is enabled (default: cyan)
           --no-auto-start      Do not auto-start the relay daemon on browser/MCP commands
           --wait MS            Extension connect timeout for `ensure` (default: 5000)
           --dir PATH           Target directory for `t3-relay install`
+          --foreground         Open new tab in foreground for `t3-relay open`
+          --no-focus           Switch tab without raising OS window for `t3-relay activate`
+          --scroll             Scroll target element into view for `click` / `type`
+          --focus              Move DOM focus to target element for `click` / `type`
       -o, --out PATH           Output file path for `t3-relay screenshot` (default: screenshot.png)
           --jpeg               Capture JPEG instead of PNG for `screenshot`
           --full-page          Capture beyond viewport for `screenshot`
@@ -224,7 +233,8 @@ pub fn parse_args(
         }
     }
 
-    let group_enabled = saved.group_enabled ?? true
+    let group_enabled = saved.group_enabled ?? false
+    let background_mode = saved.background_mode ?? true
     let group_title = match saved.group_title {
         .Some(t) => t.clone(),
         .None => DEFAULT_GROUP_TITLE,
@@ -239,6 +249,10 @@ pub fn parse_args(
     let full_page = false
     let format = "png"
     let clear_first = true
+    let open_background = true
+    let activate_focus_window = true
+    let action_scroll = false
+    let action_focus = false
     let auto_start = true
     let wait_ms: u64 = DEFAULT_ENSURE_WAIT_MS
     let install_dir: Option<str> = .None
@@ -289,6 +303,31 @@ pub fn parse_args(
         }
         if arg == "--group" {
             group_enabled = true
+            continue(i + 1)
+        }
+        if arg == "--background" {
+            background_mode = true
+            open_background = true
+            continue(i + 1)
+        }
+        if arg == "--allow-focus" {
+            background_mode = false
+            continue(i + 1)
+        }
+        if arg == "--foreground" {
+            open_background = false
+            continue(i + 1)
+        }
+        if arg == "--no-focus" {
+            activate_focus_window = false
+            continue(i + 1)
+        }
+        if arg == "--scroll" {
+            action_scroll = true
+            continue(i + 1)
+        }
+        if arg == "--focus" {
+            action_focus = true
             continue(i + 1)
         }
         if arg == "--group-title" {
@@ -376,7 +415,7 @@ pub fn parse_args(
     } else {
         .None
     }
-    let cfg = t3_relay.daemon.StartConfig { port, token, group, verbose }
+    let cfg = t3_relay.daemon.StartConfig { port, token, group, background_mode, verbose }
 
     if subcmd == "serve" {
         if !positionals.is_empty() { fail ArgError { message: "unexpected argument '${positionals[0]}'" } }
@@ -436,8 +475,11 @@ pub fn parse_args(
         return .Mcp { cfg, auto_start }
     }
     if subcmd == "open" {
+        if action_focus || action_scroll {
+            fail ArgError { message: "`--focus`/`--scroll` apply to `click`/`type`; use `--foreground` with `open`" }
+        }
         let url = if positionals.is_empty() { "about:blank" } else { positionals[0].clone() }
-        return .Open { cfg, url, json: json_out, auto_start }
+        return .Open { cfg, url, background: open_background, json: json_out, auto_start }
     }
     if subcmd == "close" {
         if positionals.is_empty() { fail ArgError { message: "usage: t3-relay close <target>" } }
@@ -445,7 +487,7 @@ pub fn parse_args(
     }
     if subcmd == "activate" {
         if positionals.is_empty() { fail ArgError { message: "usage: t3-relay activate <target>" } }
-        return .Activate { cfg, target: positionals[0].clone(), auto_start }
+        return .Activate { cfg, target: positionals[0].clone(), focus_window: activate_focus_window, auto_start }
     }
     if subcmd == "navigate" {
         if positionals.len() < 2 { fail ArgError { message: "usage: t3-relay navigate <target> <url>" } }
@@ -471,7 +513,14 @@ pub fn parse_args(
     }
     if subcmd == "click" {
         if positionals.len() < 2 { fail ArgError { message: "usage: t3-relay click <target> <selector>" } }
-        return .Click { cfg, target: positionals[0].clone(), selector: positionals[1].clone(), auto_start }
+        return .Click {
+            cfg,
+            target: positionals[0].clone(),
+            selector: positionals[1].clone(),
+            scroll: action_scroll,
+            focus: action_focus,
+            auto_start,
+        }
     }
     if subcmd == "type" {
         if positionals.len() < 3 { fail ArgError { message: "usage: t3-relay type <target> <selector> <text>" } }
@@ -481,6 +530,8 @@ pub fn parse_args(
             selector: positionals[1].clone(),
             text: positionals[2].clone(),
             clear_first,
+            scroll: action_scroll,
+            focus: action_focus,
             auto_start,
         }
     }
@@ -564,6 +615,8 @@ priv fn run_config(
             std.sys.Stdio.write_out("  port    ${cfg.port}\n") ?? ()
             std.sys.Stdio.write_out("  token   $tok_shown\n") ?? ()
             std.sys.Stdio.write_out("  group   $grp_shown\n") ?? ()
+            let bg_shown = if cfg.background_mode { "background (non-intrusive)" } else { "allow-focus" }
+            std.sys.Stdio.write_out("  mode    $bg_shown\n") ?? ()
             0
         },
         .Set => {
@@ -577,6 +630,7 @@ priv fn run_config(
                 group_enabled: .Some(ge),
                 group_title: gt,
                 group_color: gc,
+                background_mode: .Some(cfg.background_mode),
             }
             let path = try {
                 t3_relay.daemon.save_config(saved)?
@@ -952,13 +1006,14 @@ pub fn main() -> u8 needs {
                 port: cfg.port,
                 token: cfg.token,
                 group: cfg.group,
+                background_mode: cfg.background_mode,
                 verbose: cfg.verbose,
             })
         },
-        .Open { cfg, url, json, auto_start } => {
+        .Open { cfg, url, background, json, auto_start } => {
             if !auto_ensure_for_cli(cfg, auto_start) { return 1 }
             try {
-                let tid = t3_relay.cdp_client.open_tab(cfg.port, url)?
+                let tid = t3_relay.cdp_client.open_tab(cfg.port, url, background)?
                 if json {
                     std.sys.Stdio.write_out("{\"targetId\":\"$tid\"}\n") ?? ()
                 } else {
@@ -985,14 +1040,18 @@ pub fn main() -> u8 needs {
                 },
             }
         },
-        .Activate { cfg, target, auto_start } => {
+        .Activate { cfg, target, focus_window, auto_start } => {
             if !auto_ensure_for_cli(cfg, auto_start) { return 1 }
             try {
-                let tab = t3_relay.cdp_client.activate_tab(cfg.port, target)?
-                std.sys.Stdio.write_out("Activated ${tab.id} (${tab.title})\n") ?? ()
+                let res = t3_relay.cdp_client.activate_tab(
+                    cfg.port,
+                    target,
+                    t3_relay.cdp_client.ActivateOpts { force_focus: true, focus_window },
+                )?
+                std.sys.Stdio.write_out("Activated ${res.tab.id} (${res.tab.title})\n") ?? ()
                 0
             } catch {
-                t3_relay.cdp_client.ClientError { message } => {
+                t3_relay.cdp_client.ClientError { message, .. } => {
                     eprint_cli_error("activate", message)
                     1
                 },
@@ -1052,10 +1111,15 @@ pub fn main() -> u8 needs {
                 },
             }
         },
-        .Click { cfg, target, selector, auto_start } => {
+        .Click { cfg, target, selector, scroll, focus, auto_start } => {
             if !auto_ensure_for_cli(cfg, auto_start) { return 1 }
             try {
-                let res = t3_relay.cdp_client.click_selector(cfg.port, target, selector)?
+                let res = t3_relay.cdp_client.click_selector(
+                    cfg.port,
+                    target,
+                    selector,
+                    t3_relay.cdp_client.ClickOpts { scroll, focus },
+                )?
                 std.sys.Stdio.write_out("$res\n") ?? ()
                 0
             } catch {
@@ -1065,10 +1129,16 @@ pub fn main() -> u8 needs {
                 },
             }
         },
-        .TypeText { cfg, target, selector, text, clear_first, auto_start } => {
+        .TypeText { cfg, target, selector, text, clear_first, scroll, focus, auto_start } => {
             if !auto_ensure_for_cli(cfg, auto_start) { return 1 }
             try {
-                let res = t3_relay.cdp_client.type_selector(cfg.port, target, selector, text, clear_first)?
+                let res = t3_relay.cdp_client.type_selector(
+                    cfg.port,
+                    target,
+                    selector,
+                    text,
+                    t3_relay.cdp_client.TypeOpts { clear_first, scroll, focus },
+                )?
                 std.sys.Stdio.write_out("$res\n") ?? ()
                 0
             } catch {

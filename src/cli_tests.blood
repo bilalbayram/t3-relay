@@ -1,26 +1,28 @@
 /// Unit tests for CLI parsing and hermetic extension installation.
 namespace t3_relay.cli_tests
 
-test "defaults to serve on 9224 with t3/cyan tab group" {
+test "defaults to serve on 9224 in background mode with grouping opt-in" {
     let cmd = t3_relay.parse_args([], .None, .None)?
     match cmd {
         .Serve { cfg } => {
             assert cfg.port == 9224
             assert cfg.token.is_none()
             assert !cfg.verbose
-            assert cfg.group is .Some(g) && g.title == "t3" && g.color == "cyan"
+            assert cfg.group.is_none()
+            assert cfg.background_mode
         },
         _ => assert false,
     }
 }
 
-test "parses classic bare port+token flags without explicit serve subcommand" {
-    let cmd = t3_relay.parse_args(["-p", "9333", "--token", "secret123", "--no-group", "-v"], .None, .None)?
+test "parses classic bare port+token flags and opt-in --group / --allow-focus" {
+    let cmd = t3_relay.parse_args(["-p", "9333", "--token", "secret123", "--group", "--allow-focus", "-v"], .None, .None)?
     match cmd {
         .Serve { cfg } => {
             assert cfg.port == 9333
             assert cfg.token is .Some(t) && t == "secret123"
-            assert cfg.group.is_none()
+            assert cfg.group is .Some(g) && g.title == "t3" && g.color == "cyan"
+            assert !cfg.background_mode
             assert cfg.verbose
         },
         _ => assert false,
@@ -85,7 +87,13 @@ test "parses start, ensure, config, service, install, status, tabs, and stop sub
 
 test "parses native browser and mcp subcommands" {
     let op = t3_relay.parse_args(["open", "https://example.com", "--json"], .None, .None)?
-    assert op is .Open { url, json: true, auto_start: true, .. } && url == "https://example.com"
+    assert op is .Open { url, background: true, json: true, auto_start: true, .. } && url == "https://example.com"
+
+    let op_fg = t3_relay.parse_args(["open", "https://example.com", "--foreground"], .None, .None)?
+    assert op_fg is .Open { background: false, .. }
+
+    let act_nf = t3_relay.parse_args(["activate", "PAGE42", "--no-focus"], .None, .None)?
+    assert act_nf is .Activate { focus_window: false, .. }
 
     let ev = t3_relay.parse_args(["eval", "active", "document.title", "--await"], .None, .None)?
     assert ev is .Eval { target, expression, await_promise: true, .. }
@@ -102,10 +110,13 @@ test "parses native browser and mcp subcommands" {
     assert sn is .Snapshot { target, .. } && target == "github"
 
     let ck = t3_relay.parse_args(["click", "active", "button.save"], .None, .None)?
-    assert ck is .Click { target, selector, .. } && target == "active" && selector == "button.save"
+    assert ck is .Click { target, selector, scroll: false, focus: false, .. } && target == "active" && selector == "button.save"
+
+    let ck_sf = t3_relay.parse_args(["click", "active", "button.save", "--scroll", "--focus"], .None, .None)?
+    assert ck_sf is .Click { scroll: true, focus: true, .. }
 
     let ty = t3_relay.parse_args(["type", "active", "input[name=q]", "blood", "--append"], .None, .None)?
-    assert ty is .TypeText { target, selector, text, clear_first: false, .. }
+    assert ty is .TypeText { target, selector, text, clear_first: false, scroll: false, focus: false, .. }
         && target == "active"
         && selector == "input[name=q]"
         && text == "blood"
@@ -130,6 +141,14 @@ test "rejects invalid port and unknown subcommand" {
         t3_relay.ArgError { .. } => true,
     }
     assert bad_cmd
+
+    let bad_open_focus: bool = try {
+        let _ = t3_relay.parse_args(["open", "https://example.com", "--focus"], .None, .None)?
+        false
+    } catch {
+        t3_relay.ArgError { .. } => true,
+    }
+    assert bad_open_focus
 }
 
 test "install_extension writes all 4 MV3 extension files into MemFs" {

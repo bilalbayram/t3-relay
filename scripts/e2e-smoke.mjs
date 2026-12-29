@@ -93,8 +93,8 @@ try {
 	}
 	console.log("  [ok] install");
 
-	// 2. Start detached background daemon via `t3-relay start`
-	const startOut = execFileSync(BIN, ["start", "-p", String(PORT), "--token", TOKEN, "-v"], {
+	// 2. Start detached background daemon via `t3-relay start` (with --group to test grouping too)
+	const startOut = execFileSync(BIN, ["start", "-p", String(PORT), "--token", TOKEN, "--group", "-v"], {
 		env,
 		encoding: "utf8",
 	});
@@ -142,61 +142,64 @@ try {
 	const extRpcs = [];
 	let useBigShot = true;
 
-	extWs.onmessage = ev => {
-		const msg = JSON.parse(ev.data);
-		if (msg.t !== "rpc") return;
-		extRpcs.push(msg);
-		if (msg.op === "attach") {
-			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: {} }));
-		} else if (msg.op === "group") {
-			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { grouped: { "42": 700 } } }));
-		} else if (msg.op === "createTab") {
-			extWs.send(
-				JSON.stringify({
-					t: "rpcResult",
-					id: msg.id,
-					ok: true,
-					result: {
-						tab: {
-							tabId: 99,
-							url: msg.url,
-							title: "New Tab",
-							active: true,
-							windowId: 1,
-							pinned: false,
-							groupId: -1,
-							discarded: false,
+	function attachMockExtHandler(sock) {
+		sock.onmessage = ev => {
+			const msg = JSON.parse(ev.data);
+			if (msg.t !== "rpc") return;
+			extRpcs.push(msg);
+			if (msg.op === "attach") {
+				sock.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: {} }));
+			} else if (msg.op === "group") {
+				sock.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { grouped: { "42": 700 } } }));
+			} else if (msg.op === "createTab") {
+				sock.send(
+					JSON.stringify({
+						t: "rpcResult",
+						id: msg.id,
+						ok: true,
+						result: {
+							tab: {
+								tabId: 99,
+								url: msg.url,
+								title: "New Tab",
+								active: true,
+								windowId: 1,
+								pinned: false,
+								groupId: -1,
+								discarded: false,
+							},
 						},
-					},
-				}),
-			);
-		} else if (msg.op === "removeTab") {
-			extWs.send(JSON.stringify({ t: "tabRemoved", tabId: msg.tabId }));
-			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: {} }));
-		} else if (msg.op === "send" && msg.method === "Page.captureScreenshot") {
-			const data = useBigShot ? bigPayload : smallPngB64;
-			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { data } }));
-		} else if (msg.op === "send" && msg.method === "Runtime.evaluate") {
-			const expr = String(msg.params?.expression ?? "");
-			const value = expr.includes("elements")
-				? { url: "https://example.com/", title: "Example Domain", text: "Hello world", elements: [] }
-				: expr.includes("document.title")
-					? `title-of-${msg.tabId}`
-					: { expr, tabId: msg.tabId, sessionId: msg.sessionId ?? null };
-			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { type: typeof value, value } } }));
-		} else if (msg.op === "send") {
-			extWs.send(
-				JSON.stringify({
-					t: "rpcResult",
-					id: msg.id,
-					ok: true,
-					result: { method: msg.method, sessionId: msg.sessionId ?? null },
-				}),
-			);
-		} else {
-			extWs.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: {} }));
-		}
-	};
+					}),
+				);
+			} else if (msg.op === "removeTab") {
+				sock.send(JSON.stringify({ t: "tabRemoved", tabId: msg.tabId }));
+				sock.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: {} }));
+			} else if (msg.op === "send" && msg.method === "Page.captureScreenshot") {
+				const data = useBigShot ? bigPayload : smallPngB64;
+				sock.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { data } }));
+			} else if (msg.op === "send" && msg.method === "Runtime.evaluate") {
+				const expr = String(msg.params?.expression ?? "");
+				const value = expr.includes("elements")
+					? { url: "https://example.com/", title: "Example Domain", text: "Hello world", elements: [] }
+					: expr.includes("document.title")
+						? `title-of-${msg.tabId}`
+						: { expr, tabId: msg.tabId, sessionId: msg.sessionId ?? null };
+				sock.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { type: typeof value, value } } }));
+			} else if (msg.op === "send") {
+				sock.send(
+					JSON.stringify({
+						t: "rpcResult",
+						id: msg.id,
+						ok: true,
+						result: { method: msg.method, sessionId: msg.sessionId ?? null },
+					}),
+				);
+			} else {
+				sock.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: {} }));
+			}
+		};
+	}
+	attachMockExtHandler(extWs);
 
 	extWs.send(
 		JSON.stringify({
@@ -308,8 +311,109 @@ try {
 
 	const openJson = JSON.parse(await runBin(["open", "https://example.org", "--json", "-p", String(PORT)]));
 	assert(openJson.targetId === "PAGE99", `unexpected open output: ${JSON.stringify(openJson)}`);
+	const createRpc = extRpcs.find(r => r.op === "createTab");
+	assert(createRpc && createRpc.background === true, `open must default to background:true, got ${JSON.stringify(createRpc)}`);
 	await runBin(["close", "99", "-p", String(PORT)]);
-	console.log("  [ok] native CLI verbs (eval, explicit wake, screenshot PNG decode, snapshot, open, close)");
+	console.log("  [ok] native CLI verbs (eval, explicit wake, screenshot PNG decode, snapshot, background open, close)");
+
+	// 9b. Background-mode focus-steal guard & debugger-free scripting + CSP fallback E2E
+	wrkWs.send(JSON.stringify({ id: 14, sessionId: wrkPageSession, method: "Page.bringToFront" }));
+	await waitFor(() => wrkMsgs.find(m => m.id === 14), "Page.bringToFront background reply");
+	assert(!extRpcs.some(r => r.op === "send" && r.method === "Page.bringToFront"), "background mode must intercept Page.bringToFront");
+	wrkWs.send(JSON.stringify({ id: 15, method: "Target.activateTarget", params: { targetId: "PAGE42" } }));
+	await waitFor(() => wrkMsgs.find(m => m.id === 15), "Target.activateTarget background reply");
+	assert(!extRpcs.some(r => r.op === "activateTab"), "background mode must not call activateTab without forceFocus");
+
+	// Re-announce hello with scripting capability and verify ZERO debugger attach on snapshot/click/type/navigate/eval + CSP fallback!
+	const extWs2 = new WebSocket(`ws://127.0.0.1:${PORT}/ext?token=${encodeURIComponent(TOKEN)}`);
+	await new Promise((res, rej) => {
+		extWs2.onopen = res;
+		extWs2.onerror = rej;
+	});
+	const scriptRpcs = [];
+	extWs2.onmessage = ev => {
+		const msg = JSON.parse(ev.data);
+		if (msg.t !== "rpc") return;
+		scriptRpcs.push(msg);
+		if (msg.op === "snapshotTab") {
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { url: "https://script.example/", title: "Silent Snapshot", text: "No banner", elements: [] } } }));
+		} else if (msg.op === "navigateTab") {
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { url: msg.url } }));
+		} else if (msg.op === "clickSelector") {
+			assert(msg.scroll === false && msg.focus === false, "click must default to scroll:false, focus:false");
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { clicked: true, tag: "button", text: "Go" } } }));
+		} else if (msg.op === "typeSelector") {
+			assert(msg.scroll === false && msg.focus === false, "type must default to scroll:false, focus:false");
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { typed: true, tag: "input", length: msg.text.length } } }));
+		} else if (msg.op === "evalTab") {
+			if (msg.expression.includes("CSP_BLOCK")) {
+				extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { fallback: true, reason: "unsafe-eval blocked" } }));
+			} else {
+				extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { valueJson: JSON.stringify("silent-eval-ok") } }));
+			}
+		} else if (msg.op === "send" && msg.method === "Runtime.evaluate") {
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { type: "string", value: "debugger-fallback-ok" } } }));
+		} else {
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: {} }));
+		}
+	};
+	extWs2.send(
+		JSON.stringify({
+			t: "hello",
+			userAgent: "Mozilla/5.0 Helium/1.0 Chrome/159.0.0.0",
+			browserVersion: "Chrome/159.0.0.0",
+			capabilities: ["scripting"],
+			tabs: [
+				{ tabId: 44, url: "https://script.example/", title: "Silent Page", active: false, windowId: 1, pinned: false, groupId: -1, discarded: false },
+			],
+			attachedTabIds: [],
+		}),
+	);
+	await waitFor(async () => {
+		const h = await httpGet(PORT, "/health");
+		return h.status === 200 && JSON.parse(h.body).scripting === true;
+	}, "scripting extension ready");
+
+	const silentSnap = JSON.parse(await runBin(["snapshot", "44", "-p", String(PORT)]));
+	assert(silentSnap.title === "Silent Snapshot", "silent snapshot failed");
+	await runBin(["navigate", "44", "https://script.example/next", "-p", String(PORT)]);
+	await runBin(["click", "44", "button.go", "-p", String(PORT)]);
+	await runBin(["type", "44", "input#q", "hello", "-p", String(PORT)]);
+	const silentEval = (await runBin(["eval", "44", "document.title", "-p", String(PORT)])).trim();
+	assert(silentEval === '"silent-eval-ok"', `unexpected silent eval: ${silentEval}`);
+	assert(!scriptRpcs.some(r => r.op === "attach"), "debugger-free scripting path MUST NOT attach chrome.debugger!");
+
+	// Strict-CSP eval transparently falls back to chrome.debugger!
+	const cspEval = (await runBin(["eval", "44", "CSP_BLOCK", "-p", String(PORT)])).trim();
+	assert(cspEval === '"debugger-fallback-ok"', `CSP fallback failed: ${cspEval}`);
+	assert(scriptRpcs.some(r => r.op === "attach" && r.tabId === 44), "CSP fallback must attach debugger");
+	extWs2.close();
+
+	// Reconnect original extWs for MCP / doctor checks below
+	const extWs3 = new WebSocket(`ws://127.0.0.1:${PORT}/ext?token=${encodeURIComponent(TOKEN)}`);
+	await new Promise((res, rej) => {
+		extWs3.onopen = res;
+		extWs3.onerror = rej;
+	});
+	attachMockExtHandler(extWs3);
+	extWs3.send(
+		JSON.stringify({
+			t: "hello",
+			userAgent: "Mozilla/5.0 Helium/1.0 Chrome/136.0.0.0",
+			browserVersion: "Chrome/136.0.0.0",
+			tabs: [
+				{ tabId: 1, url: "chrome://extensions", title: "Extensions", active: false, windowId: 1, pinned: false, groupId: -1, discarded: false },
+				{ tabId: 42, url: "https://example.com/", title: "Example Domain", active: true, windowId: 1, pinned: false, groupId: -1, discarded: false },
+				{ tabId: 43, url: "https://t3.codes/", title: "T3 Code", active: false, windowId: 1, pinned: false, groupId: -1, discarded: true },
+			],
+			attachedTabIds: [],
+		}),
+	);
+	await waitFor(async () => {
+		const h = await httpGet(PORT, "/health");
+		return h.status === 200 && JSON.parse(h.body).tabs === 2;
+	}, "original mock extension reconnected");
+	console.log("  [ok] background focus-steal guard + debugger-free scripting + CSP fallback");
 
 	// 10. Live native stdio MCP server (`t3-relay mcp -p PORT`)
 	const mcpInput = [
@@ -358,6 +462,7 @@ try {
 	supWs.close();
 	wrkWs.close();
 	extWs.close();
+	extWs3.close();
 	const stopOut = execFileSync(BIN, ["stop", "-p", String(PORT)], { env, encoding: "utf8" });
 	assert(stopOut.includes("Stopped t3-relay"), `unexpected stop output: ${stopOut}`);
 	startedDaemon = false;
@@ -388,7 +493,88 @@ try {
 	assert(!logText.includes(TOKEN) && !startOut.includes(TOKEN), "SECRET TOKEN LEAKED IN LOGS OR OUTPUT!");
 	console.log("  [ok] zero secret leakage");
 
-	console.log("\nALL 15 E2E SMOKE CHECKS PASSED!");
+	// 16. Worker-level injected page function checks (evalInPage CSP probe, no double execution, password redaction)
+	const bgSrc = fs.readFileSync(path.resolve("extension/background.js"), "utf8");
+	const extractFn = name => {
+		const start = bgSrc.indexOf(`function ${name}(`);
+		assert(start !== -1, `missing function ${name} in extension/background.js`);
+		let depth = 0;
+		let end = -1;
+		for (let i = bgSrc.indexOf("{", start); i < bgSrc.length; i++) {
+			if (bgSrc[i] === "{") depth++;
+			else if (bgSrc[i] === "}") {
+				depth--;
+				if (depth === 0) {
+					end = i + 1;
+					break;
+				}
+			}
+		}
+		assert(end !== -1, `unbalanced braces in ${name}`);
+		return bgSrc.slice(start, end);
+	};
+	const vm = await import("node:vm");
+	const evalInPageSrc = extractFn("evalInPage");
+	// 16a. Exception mentioning "unsafe-eval" or null-prototype throw AFTER code starts MUST NOT trigger fallback (no double-exec!).
+	const ctxNormal = { counter: 0 };
+	vm.createContext(ctxNormal);
+	const resThrow = vm.runInContext(
+		`(${evalInPageSrc})('counter++; throw new Error("unsafe-eval unavailable")', false)`,
+		ctxNormal,
+	);
+	assert(ctxNormal.counter === 1, `expected counter=1, got ${ctxNormal.counter}`);
+	assert(!resThrow.fallback && resThrow.ok === false && resThrow.error.includes("unsafe-eval"), `unexpected throw res: ${JSON.stringify(resThrow)}`);
+	const resNullProto = vm.runInContext(
+		`(${evalInPageSrc})('counter++; throw Object.create(null)', false)`,
+		ctxNormal,
+	);
+	assert(ctxNormal.counter === 2, `expected counter=2, got ${ctxNormal.counter}`);
+	assert(!resNullProto.fallback && resNullProto.ok === false, `null-proto throw must not fallback: ${JSON.stringify(resNullProto)}`);
+	// 16b. Side-effect-free CSP probe blocks BEFORE running expression when eval is disallowed.
+	const ctxCsp = { counter: 0 };
+	vm.createContext(ctxCsp, { codeGeneration: { strings: false, wasm: false } });
+	const resCsp = vm.runInContext(`(${evalInPageSrc})('counter++', false)`, ctxCsp);
+	assert(ctxCsp.counter === 0, `CSP probe must prevent user code execution, got counter=${ctxCsp.counter}`);
+	assert(resCsp.fallback === true, `CSP block must request fallback, got ${JSON.stringify(resCsp)}`);
+	// 16c. Rejected promise returns ok:false without fallback.
+	const resRej = await vm.runInContext(`(${evalInPageSrc})('Promise.reject(new TypeError("Failed to fetch"))', true)`, ctxNormal);
+	assert(!resRej.fallback && resRej.ok === false && resRej.error.includes("Failed to fetch"), `unexpected reject res: ${JSON.stringify(resRej)}`);
+	// 16d. Password input value is never leaked by snapshotInPage or clickInPage.
+	const fakePw = {
+		tagName: "INPUT",
+		type: "password",
+		value: "SuperSecretPass123!",
+		innerText: "",
+		textContent: "",
+		id: "pw",
+		getAttribute: () => null,
+		getBoundingClientRect: () => ({ width: 120, height: 30 }),
+		click: () => {},
+		focus: () => {},
+		scrollIntoView: () => {},
+		nodeType: 1,
+		previousElementSibling: null,
+		parentElement: null,
+	};
+	const fakeDoc = {
+		title: "Login",
+		body: { innerText: "Sign in" },
+		querySelectorAll: () => [fakePw],
+		querySelector: () => fakePw,
+	};
+	const ctxDom = {
+		document: fakeDoc,
+		location: { href: "https://login.example/" },
+		window: { getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }) },
+	};
+	vm.createContext(ctxDom);
+	const snapRes = vm.runInContext(`(${extractFn("snapshotInPage")})()`, ctxDom);
+	assert(!JSON.stringify(snapRes).includes("SuperSecretPass123!"), "snapshotInPage leaked password value!");
+	const clickRes = vm.runInContext(`(${extractFn("clickInPage")})('#pw', false, false)`, ctxDom);
+	assert(!JSON.stringify(clickRes).includes("SuperSecretPass123!"), "clickInPage leaked password value!");
+	console.log("  [ok] worker-level injected page helpers (CSP probe, no double-exec, password redaction)");
+
+	console.log("\nALL 16 E2E SMOKE CHECKS PASSED!");
 } finally {
 	if (startedDaemon) {
 		try {

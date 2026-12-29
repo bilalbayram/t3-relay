@@ -27,6 +27,8 @@ let pingTimer = null;
 let reconnectTimer = null;
 let connectionState = "disconnected"; // "disconnected" | "connecting" | "connected"
 let activePort = DEFAULT_PORT;
+/** Tab IDs with an active `chrome.debugger` session owned by this extension. */
+const ownAttachedTabs = new Set();
 
 async function loadSettings() {
 	const stored = await chrome.storage.local.get({ port: DEFAULT_PORT, token: "" });
@@ -56,7 +58,7 @@ function snapshot(tab) {
  * for Chromium to assign a renderer process (`tab.discarded === false`).
  * Never called during passive discovery or bulk auto-attach.
  */
-async function wakeTabIfDiscarded(tabId, timeoutMs = 10_000) {
+async function wakeTabIfDiscarded(tabId, timeoutMs = 10_000, waitForComplete = false) {
 	const tab = await chrome.tabs.get(tabId);
 	if (!tab.discarded) return;
 	await new Promise((resolve, reject) => {
@@ -72,9 +74,15 @@ async function wakeTabIfDiscarded(tabId, timeoutMs = 10_000) {
 		};
 		const onUpdated = (updatedId, changeInfo, updatedTab) => {
 			if (updatedId !== tabId) return;
+			if (updatedTab.discarded) return;
+			if (waitForComplete) {
+				if (updatedTab.status === "complete") finish();
+				return;
+			}
 			if (
-				!updatedTab.discarded &&
-				(changeInfo.discarded === false || updatedTab.status === "loading" || updatedTab.status === "complete")
+				changeInfo.discarded === false ||
+				updatedTab.status === "loading" ||
+				updatedTab.status === "complete"
 			) {
 				finish();
 			}
@@ -137,10 +145,13 @@ async function groupTabs(tabIds, title, color) {
 				if (dupeIds.length > 0) await chrome.tabs.group({ tabIds: dupeIds, groupId });
 			}
 			await chrome.tabs.group({ tabIds: ids, groupId });
+			if (existing[0].title !== title || existing[0].color !== color) {
+				await chrome.tabGroups.update(groupId, { title, color });
+			}
 		} else {
 			groupId = await chrome.tabs.group({ tabIds: ids });
+			await chrome.tabGroups.update(groupId, { title, color });
 		}
-		await chrome.tabGroups.update(groupId, { title, color });
 		for (const id of ids) grouped[String(id)] = groupId;
 	}
 	return { grouped };
@@ -179,24 +190,241 @@ async function setBadge(connected) {
 }
 
 async function buildHello() {
-	const [tabs, targets] = await Promise.all([chrome.tabs.query({}), chrome.debugger.getTargets()]);
+	const tabs = await chrome.tabs.query({});
 	const snapshots = [];
+	const liveIds = new Set();
 	for (const tab of tabs) {
 		const snap = snapshot(tab);
-		if (snap) snapshots.push(snap);
+		if (snap) {
+			snapshots.push(snap);
+			liveIds.add(snap.tabId);
+		}
 	}
-	const attachedTabIds = [];
-	for (const target of targets) {
-		if (target.attached && target.tabId !== undefined) attachedTabIds.push(target.tabId);
+	for (const tid of Array.from(ownAttachedTabs)) {
+		if (!liveIds.has(tid)) ownAttachedTabs.delete(tid);
 	}
 	const versionMatch = /Chrome\/[\d.]+/.exec(navigator.userAgent);
+	const capabilities = ["background"];
+	if (chrome.scripting && typeof chrome.scripting.executeScript === "function") {
+		capabilities.push("scripting");
+	}
 	return {
 		t: "hello",
 		userAgent: navigator.userAgent,
 		browserVersion: versionMatch ? versionMatch[0] : "Chrome/unknown",
 		tabs: snapshots,
-		attachedTabIds,
+		attachedTabIds: Array.from(ownAttachedTabs),
+		capabilities,
 	};
+}
+
+// ---- Debugger-free page scripting helpers (zero Chrome debugger infobar) ----
+
+function snapshotInPage() {
+	const esc = s =>
+		typeof CSS !== "undefined" && CSS.escape ? CSS.escape(s) : String(s).replace(/([^\w-])/g, "\\$1");
+	const clean = (s, max) => String(s || "").replace(/\s+/g, " ").trim().slice(0, max);
+	const cssSelector = el => {
+		const tag = el.tagName.toLowerCase();
+		if (el.id) return "#" + esc(el.id);
+		for (const attr of ["data-testid", "name", "aria-label"]) {
+			const v = el.getAttribute(attr);
+			if (v) {
+				const cand = tag + "[" + attr + '="' + v.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"]';
+				if (document.querySelectorAll(cand).length === 1) return cand;
+			}
+		}
+		const parts = [];
+		let cur = el;
+		for (let depth = 0; cur && cur.nodeType === 1 && depth < 5; depth++) {
+			const t = cur.tagName.toLowerCase();
+			if (cur.id) {
+				parts.unshift("#" + esc(cur.id));
+				break;
+			}
+			let idx = 1;
+			let sib = cur.previousElementSibling;
+			while (sib) {
+				if (sib.tagName === cur.tagName) idx++;
+				sib = sib.previousElementSibling;
+			}
+			parts.unshift(t + ":nth-of-type(" + idx + ")");
+			if (t === "body") break;
+			cur = cur.parentElement;
+		}
+		return parts.join(" > ");
+	};
+	const visible = el => {
+		const style = window.getComputedStyle(el);
+		if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+		const r = el.getBoundingClientRect();
+		return r.width > 0 && r.height > 0;
+	};
+	const nodes = document.querySelectorAll(
+		"a[href], button, input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='checkbox'], [role='radio'], [role='tab'], [contenteditable='true']",
+	);
+	const elements = [];
+	for (const el of nodes) {
+		if (elements.length >= 60) break;
+		if (!visible(el)) continue;
+		const tag = el.tagName.toLowerCase();
+		const role = el.getAttribute("role") || "";
+		const inputType = tag === "input" ? String(el.type || "").toLowerCase() : "";
+		const safeValue = inputType === "password" || inputType === "hidden" ? "" : el.value || "";
+		const label = clean(
+			el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || safeValue || el.getAttribute("title") || "",
+			120,
+		);
+		const entry = { tag, role, text: label, selector: cssSelector(el) };
+		if (tag === "a" && el.href) entry.href = el.href;
+		if ((tag === "input" || tag === "button") && el.type) entry.type = el.type;
+		elements.push(entry);
+	}
+	const text = clean(document.body ? document.body.innerText : "", 8000);
+	return { url: location.href, title: document.title || "", text, elements };
+}
+
+function clickInPage(selector, scroll, focus) {
+	const el = document.querySelector(selector);
+	if (!el) return { ok: false, error: "Element not found: " + selector };
+	if (scroll) el.scrollIntoView({ block: "center", inline: "center" });
+	if (focus && typeof el.focus === "function") el.focus({ preventScroll: !scroll });
+	el.click();
+	const tag = el.tagName.toLowerCase();
+	const inputType = tag === "input" ? String(el.type || "").toLowerCase() : "";
+	const safeValue = inputType === "password" || inputType === "hidden" ? "" : el.value || "";
+	const text = String(el.innerText || el.textContent || el.getAttribute("aria-label") || safeValue || "")
+		.replace(/\s+/g, " ")
+		.trim()
+		.slice(0, 120);
+	return { ok: true, value: { clicked: true, tag, text } };
+}
+
+function typeInPage(selector, text, clearFirst, scroll, focus) {
+	const el = document.querySelector(selector);
+	if (!el) return { ok: false, error: "Element not found: " + selector };
+	if (scroll) el.scrollIntoView({ block: "center", inline: "center" });
+	if (focus && typeof el.focus === "function") el.focus({ preventScroll: !scroll });
+	const tag = el.tagName.toLowerCase();
+	if (tag === "input" || tag === "textarea") {
+		const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+		const desc = Object.getOwnPropertyDescriptor(proto, "value");
+		const next = clearFirst ? text : String(el.value || "") + text;
+		if (desc && desc.set) desc.set.call(el, next);
+		else el.value = next;
+		el.dispatchEvent(new Event("input", { bubbles: true }));
+		el.dispatchEvent(new Event("change", { bubbles: true }));
+		return { ok: true, value: { typed: true, tag, length: next.length } };
+	}
+	if (el.isContentEditable) {
+		const next = clearFirst ? text : String(el.textContent || "") + text;
+		el.textContent = next;
+		el.dispatchEvent(new Event("input", { bubbles: true }));
+		el.dispatchEvent(new Event("change", { bubbles: true }));
+		return { ok: true, value: { typed: true, tag, length: next.length } };
+	}
+	return { ok: false, error: "Element is not editable: " + tag };
+}
+
+function evalInPage(expression, awaitPromise) {
+	const serialize = val => {
+		if (val === undefined) return "undefined";
+		if (typeof val === "number" && (Number.isNaN(val) || !Number.isFinite(val))) return String(val);
+		if (typeof val === "bigint") return String(val) + "n";
+		try {
+			const encoded = JSON.stringify(val);
+			return encoded === undefined ? String(val) : encoded;
+		} catch {
+			return String(val);
+		}
+	};
+	const formatErr = err => {
+		try {
+			if (err && typeof err === "object" && "message" in err) {
+				let name = "Error";
+				let msg = "";
+				try {
+					name = err.name ? String(err.name) : "Error";
+				} catch {
+					name = "Error";
+				}
+				try {
+					msg = String(err.message);
+				} catch {
+					msg = "[unprintable message]";
+				}
+				return `${name}: ${msg}`;
+			}
+			return String(err);
+		} catch {
+			return "[unprintable exception]";
+		}
+	};
+	// Side-effect-free CSP / Trusted Types probe BEFORE executing user expression.
+	// Never fall back after user code starts running, preventing double execution.
+	try {
+		(0, eval)("0");
+	} catch (err) {
+		return { fallback: true, reason: formatErr(err) };
+	}
+	try {
+		const val = (0, eval)(expression);
+		if (
+			awaitPromise &&
+			val !== null &&
+			(typeof val === "object" || typeof val === "function") &&
+			typeof val.then === "function"
+		) {
+			return Promise.resolve(val).then(
+				resolved => ({ ok: true, valueJson: serialize(resolved) }),
+				err => ({ ok: false, error: formatErr(err) }),
+			);
+		}
+		return { ok: true, valueJson: serialize(val) };
+	} catch (err) {
+		return { ok: false, error: formatErr(err) };
+	}
+}
+
+async function ensureScriptingReady(tabId, wake) {
+	if (!chrome.scripting || typeof chrome.scripting.executeScript !== "function") {
+		return { fallback: true, reason: "chrome.scripting unavailable" };
+	}
+	const tab = await chrome.tabs.get(tabId);
+	if (tab.discarded) {
+		if (!wake) {
+			throw new Error("tab is discarded");
+		}
+		await wakeTabIfDiscarded(tabId, 10_000, true);
+	}
+	return null;
+}
+
+function isPreExecutionScriptingError(message) {
+	return /cannot access|cannot create|extensions gallery|must request permission|no tab with id|tab was closed|frame with id|cannot find context|showing error page|cannot be scripted/i.test(
+		message,
+	);
+}
+
+async function runScripting(tabId, world, func, args = []) {
+	try {
+		const results = await chrome.scripting.executeScript({
+			target: { tabId },
+			world,
+			func,
+			args,
+		});
+		if (!Array.isArray(results) || results.length === 0) {
+			return { fallback: true, reason: "empty scripting result" };
+		}
+		return { executed: true, value: results[0].result };
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (isPreExecutionScriptingError(msg)) {
+			return { fallback: true, reason: msg };
+		}
+		throw new Error(`JS exception: ${msg}`);
+	}
 }
 
 async function runRpc(msg) {
@@ -210,10 +438,20 @@ async function runRpc(msg) {
 				await wakeTabIfDiscarded(msg.tabId);
 			}
 			await chrome.debugger.attach({ tabId: msg.tabId }, "1.3");
+			ownAttachedTabs.add(msg.tabId);
 			return {};
 		}
 		case "detach":
-			await chrome.debugger.detach({ tabId: msg.tabId });
+			try {
+				await chrome.debugger.detach({ tabId: msg.tabId });
+				ownAttachedTabs.delete(msg.tabId);
+			} catch (err) {
+				const errMsg = err instanceof Error ? err.message : String(err);
+				if (/not attached|no tab with/i.test(errMsg)) {
+					ownAttachedTabs.delete(msg.tabId);
+				}
+				throw err;
+			}
 			return {};
 		case "send":
 			return await chrome.debugger.sendCommand(
@@ -222,7 +460,9 @@ async function runRpc(msg) {
 				msg.params,
 			);
 		case "createTab": {
-			const tab = await chrome.tabs.create({ url: msg.url });
+			const createProps = { url: msg.url, active: msg.background === false };
+			if (typeof msg.windowId === "number") createProps.windowId = msg.windowId;
+			const tab = await chrome.tabs.create(createProps);
 			const snap = snapshot(tab);
 			if (!snap) throw new Error("created tab has no id");
 			return { tab: snap };
@@ -232,9 +472,64 @@ async function runRpc(msg) {
 			return {};
 		case "activateTab": {
 			const tab = await chrome.tabs.get(msg.tabId);
-			await chrome.windows.update(tab.windowId, { focused: true });
+			if (msg.focusWindow !== false) {
+				await chrome.windows.update(tab.windowId, { focused: true });
+			}
 			await chrome.tabs.update(msg.tabId, { active: true });
 			return {};
+		}
+		case "navigateTab": {
+			const tab = await chrome.tabs.update(msg.tabId, { url: msg.url });
+			return { url: tab?.pendingUrl ?? tab?.url ?? msg.url };
+		}
+		case "snapshotTab": {
+			const notReady = await ensureScriptingReady(msg.tabId, msg.wake !== false);
+			if (notReady) return notReady;
+			const exec = await runScripting(msg.tabId, "ISOLATED", snapshotInPage);
+			if (!exec.executed) return exec;
+			return { result: exec.value };
+		}
+		case "clickSelector": {
+			const notReady = await ensureScriptingReady(msg.tabId, msg.wake !== false);
+			if (notReady) return notReady;
+			const exec = await runScripting(msg.tabId, "ISOLATED", clickInPage, [
+				msg.selector,
+				Boolean(msg.scroll),
+				Boolean(msg.focus),
+			]);
+			if (!exec.executed) return exec;
+			const out = exec.value;
+			if (!out || out.ok !== true) throw new Error(out?.error || "click failed");
+			return { result: out.value };
+		}
+		case "typeSelector": {
+			const notReady = await ensureScriptingReady(msg.tabId, msg.wake !== false);
+			if (notReady) return notReady;
+			const exec = await runScripting(msg.tabId, "ISOLATED", typeInPage, [
+				msg.selector,
+				msg.text,
+				msg.clearFirst !== false,
+				Boolean(msg.scroll),
+				Boolean(msg.focus),
+			]);
+			if (!exec.executed) return exec;
+			const out = exec.value;
+			if (!out || out.ok !== true) throw new Error(out?.error || "type failed");
+			return { result: out.value };
+		}
+		case "evalTab": {
+			const notReady = await ensureScriptingReady(msg.tabId, msg.wake !== false);
+			if (notReady) return notReady;
+			const exec = await runScripting(msg.tabId, "MAIN", evalInPage, [
+				msg.expression,
+				Boolean(msg.awaitPromise),
+			]);
+			if (!exec.executed) return exec;
+			const out = exec.value;
+			if (!out) return { fallback: true, reason: "empty eval result" };
+			if (out.fallback) return out;
+			if (out.ok !== true) throw new Error(`JS exception: ${out.error || "JavaScript evaluation exception"}`);
+			return { valueJson: out.valueJson };
 		}
 		case "group":
 			return await enqueueGroupOp(() => groupTabs(msg.tabIds, msg.title, msg.color));
@@ -329,6 +624,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
 	if (source.tabId === undefined) return;
+	ownAttachedTabs.delete(source.tabId);
 	post({ t: "detached", tabId: source.tabId, reason });
 });
 
@@ -342,7 +638,18 @@ chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {
 	if (snap) post({ t: "tabUpdated", tab: snap });
 });
 
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+	void chrome.tabs
+		.get(tabId)
+		.then(tab => {
+			const snap = snapshot(tab);
+			if (snap) post({ t: "tabUpdated", tab: snap });
+		})
+		.catch(() => {});
+});
+
 chrome.tabs.onRemoved.addListener(tabId => {
+	ownAttachedTabs.delete(tabId);
 	post({ t: "tabRemoved", tabId });
 });
 

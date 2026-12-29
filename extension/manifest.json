@@ -3,7 +3,8 @@
 	"name": "T3 Browser Relay",
 	"version": "0.1.0",
 	"description": "Connects your Chrome or Helium tabs to a local t3-relay CDP server.",
-	"permissions": ["debugger", "tabs", "tabGroups", "storage", "alarms"],
+	"permissions": ["debugger", "tabs", "tabGroups", "scripting", "storage", "alarms"],
+	"host_permissions": ["<all_urls>"],
 	"background": {
 		"service_worker": "background.js"
 	},

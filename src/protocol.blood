@@ -44,6 +44,7 @@ pub enum ExtMessage {
         browser_version: str,
         tabs: Vec<TabSnapshot>,
         attached_tab_ids: Vec<i64>,
+        capabilities: Vec<str>,
     }
     RpcResult {
         id: u64,
@@ -148,7 +149,20 @@ pub fn parse_ext_message(raw: str) -> ExtMessage fails { std.json.Bad } {
                 }
             }
         }
-        return .Hello { user_agent, browser_version, tabs, attached_tab_ids }
+        let capabilities: Vec<str> = []
+        if root.opt_field("capabilities")? is .Some(cap_cur) {
+            let iter = cap_cur
+            loop {
+                match iter.next_elem()? {
+                    .None => break,
+                    .Some(elem) => {
+                        capabilities.push(elem.as_str()?)
+                        continue
+                    },
+                }
+            }
+        }
+        return .Hello { user_agent, browser_version, tabs, attached_tab_ids, capabilities }
     }
     if tag == "rpcResult" {
         let id = root.field("id")?.as_u64()?
@@ -344,14 +358,143 @@ pub fn encode_rpc_tab_op(id: u64, op: str, tab_id: i64) -> str {
     finish_json(move out)
 }
 
-/// Encodes `{"t":"rpc","id":N,"op":"createTab","url":...}`.
-pub fn encode_rpc_create_tab(id: u64, url: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(96)
+/// Encodes `{"t":"rpc","id":N,"op":"createTab","url":...,"background":true|false}`.
+pub fn encode_rpc_create_tab(id: u64, url: str, background: bool = true) -> str {
+    let out = std.bytes.Bytes.with_capacity(112)
     out.push_byte('{')
     push_kv_str(mut out, "t", "rpc", false)
     push_kv_u64(mut out, "id", id, true)
     push_kv_str(mut out, "op", "createTab", true)
     push_kv_str(mut out, "url", url, true)
+    push_kv_bool(mut out, "background", background, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"activateTab","tabId":T,"focusWindow":true|false}`.
+pub fn encode_rpc_activate_tab(id: u64, tab_id: i64, focus_window: bool = true) -> str {
+    let out = std.bytes.Bytes.with_capacity(112)
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "activateTab", true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    push_kv_bool(mut out, "focusWindow", focus_window, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"navigateTab","tabId":T,"url":...}`.
+pub fn encode_rpc_navigate_tab(id: u64, tab_id: i64, url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + url.len())
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "navigateTab", true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    push_kv_str(mut out, "url", url, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"snapshotTab","tabId":T,"wake":true|false}`.
+pub fn encode_rpc_snapshot_tab(id: u64, tab_id: i64, wake: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(112)
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "snapshotTab", true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    push_kv_bool(mut out, "wake", wake, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Options for `clickSelector` extension RPC.
+@derive(Copy)
+pub struct ClickRpcOpts {
+    pub scroll: bool = false,
+    pub focus: bool = false,
+    pub wake: bool = true,
+}
+
+/// Options for `typeSelector` extension RPC.
+@derive(Copy)
+pub struct TypeRpcOpts {
+    pub clear_first: bool = true,
+    pub scroll: bool = false,
+    pub focus: bool = false,
+    pub wake: bool = true,
+}
+
+/// Options for `evalTab` extension RPC.
+@derive(Copy)
+pub struct EvalRpcOpts {
+    pub await_promise: bool = false,
+    pub wake: bool = true,
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"clickSelector","tabId":T,"selector":...,"scroll":...,"focus":...,"wake":...}`.
+pub fn encode_rpc_click_selector(
+    id: u64,
+    tab_id: i64,
+    selector: str,
+    opts: ClickRpcOpts,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(160 + selector.len())
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "clickSelector", true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    push_kv_str(mut out, "selector", selector, true)
+    push_kv_bool(mut out, "scroll", opts.scroll, true)
+    push_kv_bool(mut out, "focus", opts.focus, true)
+    push_kv_bool(mut out, "wake", opts.wake, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"typeSelector","tabId":T,"selector":...,"text":...,"clearFirst":...,"scroll":...,"focus":...,"wake":...}`.
+pub fn encode_rpc_type_selector(
+    id: u64,
+    tab_id: i64,
+    selector: str,
+    text: str,
+    opts: TypeRpcOpts,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(192 + selector.len() + text.len())
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "typeSelector", true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    push_kv_str(mut out, "selector", selector, true)
+    push_kv_str(mut out, "text", text, true)
+    push_kv_bool(mut out, "clearFirst", opts.clear_first, true)
+    push_kv_bool(mut out, "scroll", opts.scroll, true)
+    push_kv_bool(mut out, "focus", opts.focus, true)
+    push_kv_bool(mut out, "wake", opts.wake, true)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
+/// Encodes `{"t":"rpc","id":N,"op":"evalTab","tabId":T,"expression":...,"awaitPromise":...,"wake":...}`.
+pub fn encode_rpc_eval_tab(
+    id: u64,
+    tab_id: i64,
+    expression: str,
+    opts: EvalRpcOpts,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(160 + expression.len())
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", "evalTab", true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    push_kv_str(mut out, "expression", expression, true)
+    push_kv_bool(mut out, "awaitPromise", opts.await_promise, true)
+    push_kv_bool(mut out, "wake", opts.wake, true)
     out.push_byte('}')
     finish_json(move out)
 }
