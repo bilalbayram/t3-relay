@@ -723,6 +723,11 @@ fn forward_to_tab(
         emulate_tab_focus(mut b, tab_id, .Some(conn_id), cmd.id, cmd.session_id, "{}", now_ms, mut out)
         return
     }
+    // Enforce the same background focus policy for session-scoped Target.activateTarget.
+    if cmd.method == "Target.activateTarget" {
+        handle_activate_target(mut b, conn_id, cmd.id, cmd.session_id, cmd.params_raw, .Some(tab_id), now_ms, mut out)
+        return
+    }
     if b.ext_socket_id.is_none() {
         reply_error(conn_id, cmd.id, cmd.session_id, "relay extension is not connected", CDP_ERROR_SERVER, mut out)
         return
@@ -1009,59 +1014,7 @@ fn handle_browser_command(
         return
     }
     if cmd.method == "Target.activateTarget" {
-        let raw_tid = t3_relay.protocol.raw_opt_str(cmd.params_raw, "targetId")
-        let parsed_opt: Option<SessionRef> = match raw_tid {
-            .Some(s) => parse_target_id(s),
-            .None => .None,
-        }
-        let .Some(parsed) = parsed_opt else {
-            reply_ok(conn_id, cmd.id, .None, "{}", mut out)
-            return
-        }
-        let force_focus = t3_relay.protocol.raw_opt_bool(cmd.params_raw, "forceFocus")
-            ?? t3_relay.protocol.raw_opt_bool(cmd.params_raw, "focus")
-            ?? false
-        let focus_window = t3_relay.protocol.raw_opt_bool(cmd.params_raw, "focusWindow") ?? true
-        if b.background_mode && !force_focus {
-            let is_att = match b.tabs.get_view(parsed.tab_id) {
-                .Some(tab) => tab.attached && !tab.detaching,
-                .None => false,
-            }
-            if is_att && b.ext_socket_id.is_some() {
-                emulate_tab_focus(
-                    mut b,
-                    parsed.tab_id,
-                    .Some(conn_id),
-                    cmd.id,
-                    .None,
-                    r#"{"mode":"emulated"}"#,
-                    now_ms,
-                    mut out,
-                )
-            } else {
-                reply_ok(
-                    conn_id,
-                    cmd.id,
-                    .None,
-                    r#"{"mode":"skipped","reason":"tab is not debugger-attached; pass forceFocus:true to raise window/tab"}"#,
-                    mut out,
-                )
-            }
-            return
-        }
-        if b.ext_socket_id.is_none() {
-            reply_error(conn_id, cmd.id, .None, "relay extension is not connected", CDP_ERROR_SERVER, mut out)
-            return
-        }
-        b.rpc_seq += 1
-        let rpc_id = b.rpc_seq
-        let payload = t3_relay.protocol.encode_rpc_activate_tab(rpc_id, parsed.tab_id, focus_window)
-        b.pending_rpc.insert(rpc_id, PendingRpc {
-            op: "activateTab",
-            deadline_ms: now_ms + RPC_TIMEOUT_MS,
-            cont: .ActivateTab { conn_id, cdp_id: cmd.id, session_id: .None },
-        })
-        out.push(.SendExt { text: payload })
+        handle_activate_target(mut b, conn_id, cmd.id, .None, cmd.params_raw, .None, now_ms, mut out)
         return
     }
     // Relay-private debugger-free tab commands (`chrome.tabs` / `chrome.scripting`).
@@ -1162,10 +1115,9 @@ fn complete_rpc_ok(
         .SetFocusEmulation { tab_id, enabled, reply_conn_id, reply_cdp_id, reply_session_id, reply_json } => {
             if enabled {
                 if !has_session_holders(b, tab_id) {
-                    // Last session disconnected while enable was in flight: record and
-                    // immediately send disable so focus emulation never leaks.
-                    b.focus_emulated_tab = .Some(tab_id)
-                    clear_tab_focus_emulation(mut b, tab_id, now_ms, mut out)
+                    // Last session disconnected while enable was in flight: send disable
+                    // directly without overwriting another active tab's focus tracking.
+                    send_disable_focus_emulation(mut b, tab_id, now_ms, mut out)
                 } else {
                     if b.focus_emulated_tab is .Some(prev) {
                         if prev != tab_id {
@@ -1186,12 +1138,18 @@ fn complete_rpc_ok(
         .ForwardCdp { conn_id, cdp_id, session_id, tab_id, focus_toggle } => {
             if focus_toggle is .Some(enabled) {
                 if enabled {
-                    if b.focus_emulated_tab is .Some(prev) {
-                        if prev != tab_id {
-                            clear_tab_focus_emulation(mut b, prev, now_ms, mut out)
+                    if !has_session_holders(b, tab_id) {
+                        // Last session disconnected while forwarded focus enable was in flight;
+                        // clean up without clobbering another tab's focus_emulated_tab.
+                        send_disable_focus_emulation(mut b, tab_id, now_ms, mut out)
+                    } else {
+                        if b.focus_emulated_tab is .Some(prev) {
+                            if prev != tab_id {
+                                clear_tab_focus_emulation(mut b, prev, now_ms, mut out)
+                            }
                         }
+                        b.focus_emulated_tab = .Some(tab_id)
                     }
-                    b.focus_emulated_tab = .Some(tab_id)
                 } else if b.focus_emulated_tab is .Some(cur) {
                     if cur == tab_id { b.focus_emulated_tab = .None }
                 }
@@ -1285,23 +1243,32 @@ fn complete_rpc_err(
                 || err_msg.contains("No tab with")
                 || err_msg.contains("disconnected")
                 || err_msg.contains("replaced")
-            if b.tabs.remove(tab_id) is .Some(tab) {
-                let t = tab
-                t.detaching = false
-                if gone {
-                    t.attached = false
-                    t.raw_cdp_dirty = false
-                    t.idle_detach_at = .None
-                } else {
-                    // Ambiguous failure: physical debugger may still be attached; schedule a retry.
-                    t.idle_detach_at = .Some(now_ms + 5_000)
-                }
-                b.tabs.insert(tab_id, move t)
+            let was_dirty = match b.tabs.remove(tab_id) {
+                .Some(tab) => {
+                    let t = tab
+                    let dirty = t.raw_cdp_dirty
+                    t.detaching = false
+                    if gone {
+                        t.attached = false
+                        t.raw_cdp_dirty = false
+                        t.idle_detach_at = .None
+                    } else {
+                        // Ambiguous failure: physical debugger may still be attached; schedule a retry.
+                        t.idle_detach_at = .Some(now_ms + 5_000)
+                    }
+                    b.tabs.insert(tab_id, move t)
+                    dirty
+                },
+                .None => false,
             }
             if gone {
                 start_queued_attach_if_needed(mut b, tab_id, now_ms, mut out)
+            } else if was_dirty {
+                // Never hand an uncertain dirty debugger session (e.g. Fetch.enable) to a
+                // new client; fail queued waiters so the scheduled retry cleans it up.
+                resolve_attach_waiters(mut b, tab_id, false, now_ms, mut out)
             } else {
-                // Physical debugger is still attached; resolve any waiters that queued during detach.
+                // Clean physical debugger is still attached; resolve waiters queued during detach.
                 resolve_attach_waiters(mut b, tab_id, true, now_ms, mut out)
             }
         },
@@ -1435,7 +1402,10 @@ fn on_tab_detached(
     t.detaching = false
     t.raw_cdp_dirty = false
     t.idle_detach_at = .None
-    t.banned = true
+    // Do not ban on transient reattach failures; non-transient attach errors already set banned.
+    if reason != "reattach_failed" {
+        t.banned = true
+    }
     b.tabs.insert(tab_id, move t)
     sync_tab_grouping(mut b, tab_id, now_ms, mut out)
     retract_tab(mut b, tab_id, mut out)
@@ -1849,14 +1819,84 @@ fn start_queued_attach_if_needed(mut b: RelayBridge, tab_id: i64, now_ms: u64, m
     out.push(.SendExt { text: payload })
 }
 
+fn handle_activate_target(
+    mut b: RelayBridge,
+    conn_id: u64,
+    cdp_id: i64,
+    session_id: Option<str>,
+    params_raw: Option<str>,
+    fallback_tab_id: Option<i64>,
+    now_ms: u64,
+    mut out: Vec<BridgeAction>,
+) {
+    let raw_tid = t3_relay.protocol.raw_opt_str(params_raw, "targetId")
+    let target_tab_id: Option<i64> = match raw_tid {
+        .Some(s) => match parse_target_id(s) {
+            .Some(parsed) => .Some(parsed.tab_id),
+            .None => .None,
+        },
+        .None => fallback_tab_id,
+    }
+    let .Some(tab_id) = target_tab_id else {
+        reply_ok(conn_id, cdp_id, session_id, "{}", mut out)
+        return
+    }
+    let force_focus = t3_relay.protocol.raw_opt_bool(params_raw, "forceFocus")
+        ?? t3_relay.protocol.raw_opt_bool(params_raw, "focus")
+        ?? false
+    let focus_window = t3_relay.protocol.raw_opt_bool(params_raw, "focusWindow") ?? true
+    if b.background_mode && !force_focus {
+        let is_att = match b.tabs.get_view(tab_id) {
+            .Some(tab) => tab.attached && !tab.detaching,
+            .None => false,
+        }
+        if is_att && b.ext_socket_id.is_some() {
+            emulate_tab_focus(
+                mut b,
+                tab_id,
+                .Some(conn_id),
+                cdp_id,
+                session_id,
+                r#"{"mode":"emulated"}"#,
+                now_ms,
+                mut out,
+            )
+        } else {
+            reply_ok(
+                conn_id,
+                cdp_id,
+                session_id,
+                r#"{"mode":"skipped","reason":"tab is not debugger-attached; pass forceFocus:true to raise window/tab"}"#,
+                mut out,
+            )
+        }
+        return
+    }
+    if b.ext_socket_id.is_none() {
+        reply_error(conn_id, cdp_id, session_id, "relay extension is not connected", CDP_ERROR_SERVER, mut out)
+        return
+    }
+    b.rpc_seq += 1
+    let rpc_id = b.rpc_seq
+    let payload = t3_relay.protocol.encode_rpc_activate_tab(rpc_id, tab_id, focus_window)
+    b.pending_rpc.insert(rpc_id, PendingRpc {
+        op: "activateTab",
+        deadline_ms: now_ms + RPC_TIMEOUT_MS,
+        cont: .ActivateTab { conn_id, cdp_id, session_id: session_id.clone() },
+    })
+    out.push(.SendExt { text: payload })
+}
+
 fn maybe_detach_unused_tab(mut b: RelayBridge, tab_id: i64, now_ms: u64, mut out: Vec<BridgeAction>) {
     if has_session_holders(b, tab_id) { return }
-    clear_tab_focus_emulation(mut b, tab_id, now_ms, mut out)
     let (is_att, is_detaching, dirty) = match b.tabs.get_view(tab_id) {
         .Some(tab) => (tab.attached, tab.detaching, tab.raw_cdp_dirty),
         .None => return,
     }
     if !is_att || is_detaching { return }
+    // Keep clean tabs attached if a multi-tab auto-attach batch is still waiting on them.
+    if !dirty && has_pending_auto_attach_for_tab(b, tab_id) { return }
+    clear_tab_focus_emulation(mut b, tab_id, now_ms, mut out)
     // Always detach immediately after stateful raw CDP sessions (e.g. Fetch.enable)
     // or when idle_detach_ms == 0, so interception/debugger state never lingers.
     if b.idle_detach_ms > 0 && !dirty {
@@ -1903,20 +1943,12 @@ fn has_pending_auto_attach_for_tab(b: RelayBridge, tab_id: i64) -> bool {
     false
 }
 
-fn clear_tab_focus_emulation(mut b: RelayBridge, tab_id: i64, now_ms: u64, mut out: Vec<BridgeAction>) {
-    let matches = match b.focus_emulated_tab {
-        .Some(cur) => cur == tab_id,
-        .None => false,
-    }
-    if !matches { return }
+fn send_disable_focus_emulation(mut b: RelayBridge, tab_id: i64, now_ms: u64, mut out: Vec<BridgeAction>) {
     let is_att = match b.tabs.get_view(tab_id) {
         .Some(tab) => tab.attached,
         .None => false,
     }
-    if !is_att || b.ext_socket_id.is_none() {
-        b.focus_emulated_tab = .None
-        return
-    }
+    if !is_att || b.ext_socket_id.is_none() { return }
     b.rpc_seq += 1
     let rpc_id = b.rpc_seq
     let payload = t3_relay.protocol.encode_rpc_send(
@@ -1939,6 +1971,23 @@ fn clear_tab_focus_emulation(mut b: RelayBridge, tab_id: i64, now_ms: u64, mut o
         },
     })
     out.push(.SendExt { text: payload })
+}
+
+fn clear_tab_focus_emulation(mut b: RelayBridge, tab_id: i64, now_ms: u64, mut out: Vec<BridgeAction>) {
+    let matches = match b.focus_emulated_tab {
+        .Some(cur) => cur == tab_id,
+        .None => false,
+    }
+    if !matches { return }
+    let is_att = match b.tabs.get_view(tab_id) {
+        .Some(tab) => tab.attached,
+        .None => false,
+    }
+    if !is_att || b.ext_socket_id.is_none() {
+        b.focus_emulated_tab = .None
+        return
+    }
+    send_disable_focus_emulation(mut b, tab_id, now_ms, mut out)
 }
 
 fn emulate_tab_focus(
@@ -2134,12 +2183,23 @@ fn ensure_attached(
     now_ms: u64,
     mut out: Vec<BridgeAction>,
 ) {
-    let (attached, banned, attaching, detaching) = match b.tabs.get_view(tab_id) {
-        .Some(tab) => (tab.attached, tab.banned, tab.attaching, tab.detaching),
+    let (attached, banned, attaching, detaching, dirty_pending_detach) = match b.tabs.get_view(tab_id) {
+        .Some(tab) => (
+            tab.attached,
+            tab.banned,
+            tab.attaching,
+            tab.detaching,
+            tab.raw_cdp_dirty && tab.idle_detach_at.is_some(),
+        ),
         .None => {
             deliver_attach_waiter(mut b, move waiter, false, now_ms, mut out)
             return
         },
+    }
+    // Never reuse a dirty tab that failed detach and is awaiting cleanup retry.
+    if dirty_pending_detach {
+        deliver_attach_waiter(mut b, move waiter, false, now_ms, mut out)
+        return
     }
     if attached && !detaching {
         if b.tabs.remove(tab_id) is .Some(tab) {
@@ -2208,7 +2268,7 @@ fn deliver_attach_waiter(
             }
             for tid in cur.tab_ids {
                 let is_att = match b.tabs.get_view(tid) {
-                    .Some(tab) => tab.attached,
+                    .Some(tab) => tab.attached && !tab.detaching && !(tab.raw_cdp_dirty && tab.idle_detach_at.is_some()),
                     .None => false,
                 }
                 if !is_att {

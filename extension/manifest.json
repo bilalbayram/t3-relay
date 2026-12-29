@@ -1,7 +1,7 @@
 {
 	"manifest_version": 3,
 	"name": "T3 Browser Relay",
-	"version": "0.2.0",
+	"version": "0.2.1",
 	"description": "Connects your Chrome or Helium tabs to a local t3-relay CDP server.",
 	"permissions": ["debugger", "tabs", "tabGroups", "scripting", "storage", "alarms"],
 	"host_permissions": ["<all_urls>"],

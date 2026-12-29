@@ -798,3 +798,223 @@ test "ambiguous detach failure schedules retry, socket replace does not ban tab,
     h.drain(move a_rep)
     assert h.bridge.eligible_tab_count() == 1
 }
+
+test "pending AutoAttachBatch does not mint session on a detaching dirty tab" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(1, "https://one.example/", false, -1)},${tab_json(2, "https://two.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    // Client 1 attaches tab 1 and runs dirty Fetch.enable.
+    let c1 = h.connect_cdp()
+    let s1 = h.attach_page(1, c1, 1)
+    h.send_cdp(c1, "{\"id\":101,\"sessionId\":\"$s1\",\"method\":\"Fetch.enable\",\"params\":{}}")
+    h.ack_op(1, "send", "{}")
+
+    // Client 2 starts multi-tab Target.setAutoAttach (tab 1 is already attached; tab 2 starts attaching).
+    let c2 = h.connect_cdp()
+    h.send_cdp(c2, r#"{"id":103,"method":"Target.setAutoAttach","params":{"autoAttach":true,"flatten":true}}"#)
+
+    // Before tab 2 finishes attaching, c1 disconnects -> dirty tab 1 enters detaching!
+    let a_close: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(c1, h.now_ms, mut a_close)
+    h.drain(move a_close)
+    assert h.rpcs_of("detach").len() == 1
+
+    // Tab 2 attach completes -> batch finishes, must NOT mint TAB1 session while tab 1 is detaching!
+    h.ack_op(1, "attach", "{}")
+    let .Some(c2_msgs) = h.cdp_messages.get_view(c2) else { assert false; return }
+    let minted_tab1 = false
+    let minted_tab2 = false
+    for m in c2_msgs.view_of() {
+        if m.contains("Target.attachedToTarget") && m.contains("TAB1\"") { minted_tab1 = true }
+        if m.contains("Target.attachedToTarget") && m.contains("TAB2\"") { minted_tab2 = true }
+    }
+    assert !minted_tab1
+    assert minted_tab2
+}
+
+test "ambiguous detach failure on dirty tab rejects queued waiter and retries detach" {
+    let h = Harness {
+        bridge: t3_relay.bridge.RelayBridge.new(t3_relay.bridge.BridgeConfig {
+            group: .None,
+            background_mode: true,
+            idle_detach_ms: 30_000,
+        }),
+        ext_messages: [],
+        cdp_messages: Map.new(),
+        acked_rpcs: Set.new(),
+        now_ms: 1_000,
+        msg_seq: 100,
+    }
+    let tabs = "[${tab_json(16, "https://dirty-retry.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let c1 = h.connect_cdp()
+    let s16 = h.attach_page(1, c1, 16)
+    h.send_cdp(c1, "{\"id\":110,\"sessionId\":\"$s16\",\"method\":\"Fetch.enable\",\"params\":{}}")
+    h.ack_op(1, "send", "{}")
+    let a_close: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(c1, h.now_ms, mut a_close)
+    h.drain(move a_close)
+    let detaches = h.rpcs_of("detach")
+    assert detaches.len() == 1
+    let det_id = std.json.Cursor.new(detaches[0]).field("id")?.as_u64()?
+
+    // c2 tries to attach while dirty detach is in flight; detach fails ambiguously -> c2 must get error!
+    let c2 = h.connect_cdp()
+    h.send_cdp(c2, r#"{"id":111,"method":"Target.attachToTarget","params":{"targetId":"PAGE16","flatten":true}}"#)
+    // c3 also starts AutoAttachBatch while dirty detach is in flight -> must NOT mint TAB16!
+    let c3 = h.connect_cdp()
+    h.send_cdp(c3, r#"{"id":112,"method":"Target.setAutoAttach","params":{"autoAttach":true,"flatten":true}}"#)
+    let _ = h.acked_rpcs.insert(det_id)
+    h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$det_id,\"ok\":false,\"error\":\"ambiguous busy\"}")
+    assert h.session_for_cmd(c2, 111).is_none()
+    if h.cdp_messages.get_view(c3) is .Some(c3_msgs) {
+        for m in c3_msgs.view_of() {
+            assert !(m.contains("Target.attachedToTarget") && m.contains("TAB16\""))
+        }
+    }
+    // Immediate explicit retry while dirty tab awaits detach retry must ALSO fail cleanly!
+    h.send_cdp(c2, r#"{"id":113,"method":"Target.attachToTarget","params":{"targetId":"PAGE16","flatten":true}}"#)
+    assert h.session_for_cmd(c2, 113).is_none()
+
+    // Because no session was handed out, the 5s retry runs and emits a second detach!
+    let a_tick: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.tick(h.now_ms + 5_000, mut a_tick)
+    h.drain(move a_tick)
+    assert h.rpcs_of("detach").len() == 2
+}
+
+test "transient ReattachAfterHello failure on socket replacement does not ban tab" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(17, "https://reattach.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    let _ = h.attach_page(1, conn, 17)
+
+    // Extension reconnects on socket 2 with attachedTabIds=[] -> triggers ReattachAfterHello.
+    h.connect_ext(2, tabs)
+    assert h.rpcs_of("attach").len() == 2
+    // Replace extension socket AGAIN mid-reattach -> must fail ReattachAfterHello transiently, NOT ban tab 17!
+    let a_rep: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_connected(3, mut a_rep)
+    h.drain(move a_rep)
+    assert h.bridge.eligible_tab_count() == 1
+}
+
+test "late ForwardCdp focus enable ACK after last session closes self-clears emulation" {
+    let h = Harness {
+        bridge: t3_relay.bridge.RelayBridge.new(t3_relay.bridge.BridgeConfig {
+            group: .None,
+            background_mode: true,
+            idle_detach_ms: 30_000,
+        }),
+        ext_messages: [],
+        cdp_messages: Map.new(),
+        acked_rpcs: Set.new(),
+        now_ms: 1_000,
+        msg_seq: 100,
+    }
+    let tabs = "[${tab_json(18, "https://fwd-focus.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    let s18 = h.attach_page(1, conn, 18)
+    h.send_cdp(conn, "{\"id\":120,\"sessionId\":\"$s18\",\"method\":\"Emulation.setFocusEmulationEnabled\",\"params\":{\"enabled\":true}}")
+    let emul_id: u64 = 0
+    for raw in h.rpcs_of("send") {
+        if raw.contains("Emulation.setFocusEmulationEnabled") && raw.contains("\"enabled\":true") {
+            emul_id = std.json.Cursor.new(raw).field("id")?.as_u64()?
+        }
+    }
+    assert emul_id > 0
+
+    // Session detaches BEFORE Chrome ACKs the forwarded focus enable.
+    h.send_cdp(conn, "{\"id\":121,\"method\":\"Target.detachFromTarget\",\"params\":{\"sessionId\":\"$s18\"}}")
+    // Now Chrome ACKs the late enable -> bridge must immediately emit disable!
+    let _ = h.acked_rpcs.insert(emul_id)
+    h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$emul_id,\"ok\":true,\"result\":{}}")
+    let saw_disable = false
+    for raw in h.rpcs_of("send") {
+        if raw.contains("Emulation.setFocusEmulationEnabled") && raw.contains("\"enabled\":false") {
+            saw_disable = true
+        }
+    }
+    assert saw_disable
+}
+
+test "page-session Target.activateTarget obeys background guard" {
+    let h = Harness.new(.None)
+    let tabs = "[${tab_json(19, "https://sess-act.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let conn = h.connect_cdp()
+    let s19 = h.attach_page(1, conn, 19)
+    h.send_cdp(conn, "{\"id\":130,\"sessionId\":\"$s19\",\"method\":\"Target.activateTarget\",\"params\":{\"targetId\":\"PAGE19\"}}")
+    assert h.rpcs_of("activateTab").is_empty()
+    let saw_emul = false
+    for raw in h.rpcs_of("send") {
+        assert !raw.contains("Target.activateTarget")
+        if raw.contains("Emulation.setFocusEmulationEnabled") && raw.contains("\"enabled\":true") {
+            saw_emul = true
+        }
+    }
+    assert saw_emul
+}
+
+test "late focus enable ACK for disconnected tab B preserves active tab A focus tracking" {
+    let h = Harness {
+        bridge: t3_relay.bridge.RelayBridge.new(t3_relay.bridge.BridgeConfig {
+            group: .None,
+            background_mode: true,
+            idle_detach_ms: 30_000,
+        }),
+        ext_messages: [],
+        cdp_messages: Map.new(),
+        acked_rpcs: Set.new(),
+        now_ms: 1_000,
+        msg_seq: 100,
+    }
+    let tabs = "[${tab_json(20, "https://tab-a.example/", false, -1)},${tab_json(21, "https://tab-b.example/", false, -1)}]"
+    h.connect_ext(1, tabs)
+    let cA = h.connect_cdp()
+    let cB = h.connect_cdp()
+    let sA = h.attach_page(1, cA, 20)
+    let sB = h.attach_page(1, cB, 21)
+
+    // Tab A gets confirmed focus emulation.
+    h.send_cdp(cA, "{\"id\":140,\"sessionId\":\"$sA\",\"method\":\"Page.bringToFront\"}")
+    h.ack_op(1, "send", "{}")
+
+    // Tab B starts focus emulation, then disconnects BEFORE B's enable ACK arrives.
+    h.send_cdp(cB, "{\"id\":141,\"sessionId\":\"$sB\",\"method\":\"Emulation.setFocusEmulationEnabled\",\"params\":{\"enabled\":true}}")
+    let b_emul_id: u64 = 0
+    for raw in h.rpcs_of("send") {
+        if raw.contains("\"tabId\":21") && raw.contains("Emulation.setFocusEmulationEnabled") && raw.contains("\"enabled\":true") {
+            b_emul_id = std.json.Cursor.new(raw).field("id")?.as_u64()?
+        }
+    }
+    assert b_emul_id > 0
+    let a_close_b: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(cB, h.now_ms, mut a_close_b)
+    h.drain(move a_close_b)
+
+    // Late ACK for tab B arrives -> disables tab B WITHOUT overwriting tab A's tracking!
+    let _ = h.acked_rpcs.insert(b_emul_id)
+    h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$b_emul_id,\"ok\":true,\"result\":{}}")
+    let saw_b_disable = false
+    for raw in h.rpcs_of("send") {
+        if raw.contains("\"tabId\":21") && raw.contains("Emulation.setFocusEmulationEnabled") && raw.contains("\"enabled\":false") {
+            saw_b_disable = true
+        }
+    }
+    assert saw_b_disable
+
+    // Now closing tab A MUST still emit disable for tab A!
+    let a_close_a: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(cA, h.now_ms, mut a_close_a)
+    h.drain(move a_close_a)
+    let saw_a_disable = false
+    for raw in h.rpcs_of("send") {
+        if raw.contains("\"tabId\":20") && raw.contains("Emulation.setFocusEmulationEnabled") && raw.contains("\"enabled\":false") {
+            saw_a_disable = true
+        }
+    }
+    assert saw_a_disable
+}

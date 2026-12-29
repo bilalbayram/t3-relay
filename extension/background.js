@@ -27,6 +27,8 @@ let pingTimer = null;
 let reconnectTimer = null;
 let connectionState = "disconnected"; // "disconnected" | "connecting" | "connected"
 let activePort = DEFAULT_PORT;
+let connectPending = false;
+let disconnectCleanup = Promise.resolve();
 /** Tab IDs with an active `chrome.debugger` session owned by this extension. */
 const ownAttachedTabs = new Set();
 
@@ -327,15 +329,22 @@ function typeInPage(selector, text, clearFirst, scroll, focus) {
 }
 
 function evalInPage(expression, awaitPromise) {
-	const serialize = val => {
-		if (val === undefined) return "undefined";
-		if (typeof val === "number" && (Number.isNaN(val) || !Number.isFinite(val))) return String(val);
-		if (typeof val === "bigint") return String(val) + "n";
+	const safeString = val => {
 		try {
-			const encoded = JSON.stringify(val);
-			return encoded === undefined ? String(val) : encoded;
-		} catch {
 			return String(val);
+		} catch {
+			return "[unprintable value]";
+		}
+	};
+	const serialize = val => {
+		try {
+			if (val === undefined) return "undefined";
+			if (typeof val === "number" && (Number.isNaN(val) || !Number.isFinite(val))) return String(val);
+			if (typeof val === "bigint") return String(val) + "n";
+			const encoded = JSON.stringify(val);
+			return encoded === undefined ? safeString(val) : encoded;
+		} catch {
+			return safeString(val);
 		}
 	};
 	const formatErr = err => {
@@ -376,7 +385,13 @@ function evalInPage(expression, awaitPromise) {
 			typeof val.then === "function"
 		) {
 			return Promise.resolve(val).then(
-				resolved => ({ ok: true, valueJson: serialize(resolved) }),
+				resolved => {
+					try {
+						return { ok: true, valueJson: serialize(resolved) };
+					} catch (err) {
+						return { ok: false, error: formatErr(err) };
+					}
+				},
 				err => ({ ok: false, error: formatErr(err) }),
 			);
 		}
@@ -427,7 +442,7 @@ async function runScripting(tabId, world, func, args = []) {
 	}
 }
 
-async function runRpc(msg) {
+async function runRpc(msg, socket) {
 	switch (msg.op) {
 		case "attach": {
 			const tab = await chrome.tabs.get(msg.tabId);
@@ -438,6 +453,10 @@ async function runRpc(msg) {
 				await wakeTabIfDiscarded(msg.tabId);
 			}
 			await chrome.debugger.attach({ tabId: msg.tabId }, "1.3");
+			if (socket && (ws !== socket || socket.readyState !== WebSocket.OPEN)) {
+				await chrome.debugger.detach({ tabId: msg.tabId }).catch(() => {});
+				throw new Error("relay socket closed during attach");
+			}
 			ownAttachedTabs.add(msg.tabId);
 			return {};
 		}
@@ -526,7 +545,7 @@ async function runRpc(msg) {
 			]);
 			if (!exec.executed) return exec;
 			const out = exec.value;
-			if (!out) return { fallback: true, reason: "empty eval result" };
+			if (!out) throw new Error("JS exception: empty eval result");
 			if (out.fallback) return out;
 			if (out.ok !== true) throw new Error(`JS exception: ${out.error || "JavaScript evaluation exception"}`);
 			return { valueJson: out.valueJson };
@@ -543,7 +562,7 @@ async function runRpc(msg) {
 	}
 }
 
-function handleRelayMessage(raw) {
+function handleRelayMessage(raw, socket) {
 	let msg;
 	try {
 		msg = JSON.parse(raw);
@@ -552,16 +571,44 @@ function handleRelayMessage(raw) {
 	}
 	if (!msg || msg.t === "pong") return;
 	if (msg.t !== "rpc") return;
-	void runRpc(msg)
-		.then(result => post({ t: "rpcResult", id: msg.id, ok: true, result: result ?? {} }))
+	void runRpc(msg, socket)
+		.then(result => {
+			if (ws === socket) post({ t: "rpcResult", id: msg.id, ok: true, result: result ?? {} });
+		})
 		.catch(err => {
-			post({
-				t: "rpcResult",
-				id: msg.id,
-				ok: false,
-				error: err instanceof Error ? err.message : String(err),
-			});
+			if (ws === socket) {
+				post({
+					t: "rpcResult",
+					id: msg.id,
+					ok: false,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
 		});
+}
+
+async function detachAllOwnedTabs() {
+	const tabIds = Array.from(ownAttachedTabs);
+	for (const tabId of tabIds) {
+		try {
+			await chrome.debugger.detach({ tabId });
+			ownAttachedTabs.delete(tabId);
+		} catch (err) {
+			const errMsg = err instanceof Error ? err.message : String(err);
+			if (/not attached|no tab with/i.test(errMsg)) {
+				ownAttachedTabs.delete(tabId);
+			}
+		}
+	}
+}
+
+function runDisconnectCleanup() {
+	const task = disconnectCleanup.then(async () => {
+		await restoreGroups();
+		await detachAllOwnedTabs();
+	});
+	disconnectCleanup = task.catch(() => {});
+	return task;
 }
 
 function scheduleReconnect() {
@@ -575,8 +622,17 @@ function scheduleReconnect() {
 }
 
 async function connect() {
-	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-	const settings = await loadSettings();
+	if (connectPending || ws) return;
+	connectPending = true;
+	let settings;
+	try {
+		await disconnectCleanup;
+		if (ws) return;
+		settings = await loadSettings();
+		if (ws) return;
+	} finally {
+		connectPending = false;
+	}
 	activePort = settings.port;
 	connectionState = "connecting";
 	const tokenQuery = settings.token ? `?token=${encodeURIComponent(settings.token)}` : "";
@@ -588,13 +644,15 @@ async function connect() {
 		connectionState = "connected";
 		reconnectDelay = RECONNECT_MIN_MS;
 		void setBadge(true);
-		void buildHello().then(hello => post(hello));
+		void buildHello().then(hello => {
+			if (ws === socket) post(hello);
+		});
 		if (pingTimer !== null) clearInterval(pingTimer);
 		pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
 	};
 
 	socket.onmessage = event => {
-		if (typeof event.data === "string") handleRelayMessage(event.data);
+		if (typeof event.data === "string") handleRelayMessage(event.data, socket);
 	};
 
 	socket.onclose = () => {
@@ -606,8 +664,9 @@ async function connect() {
 			pingTimer = null;
 		}
 		void setBadge(false);
-		void restoreGroups();
-		scheduleReconnect();
+		void runDisconnectCleanup().finally(() => {
+			if (!ws) scheduleReconnect();
+		});
 	};
 
 	socket.onerror = () => {

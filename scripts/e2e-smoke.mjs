@@ -536,9 +536,25 @@ try {
 	const resCsp = vm.runInContext(`(${evalInPageSrc})('counter++', false)`, ctxCsp);
 	assert(ctxCsp.counter === 0, `CSP probe must prevent user code execution, got counter=${ctxCsp.counter}`);
 	assert(resCsp.fallback === true, `CSP block must request fallback, got ${JSON.stringify(resCsp)}`);
-	// 16c. Rejected promise returns ok:false without fallback.
+	// 16c. Rejected promise returns ok:false without fallback; unprintable resolved value does NOT throw or fallback!
 	const resRej = await vm.runInContext(`(${evalInPageSrc})('Promise.reject(new TypeError("Failed to fetch"))', true)`, ctxNormal);
 	assert(!resRej.fallback && resRej.ok === false && resRej.error.includes("Failed to fetch"), `unexpected reject res: ${JSON.stringify(resRej)}`);
+	const resUnprintable = await vm.runInContext(
+		`(${evalInPageSrc})('counter++; Promise.resolve(Object.create(null))', true)`,
+		ctxNormal,
+	);
+	assert(ctxNormal.counter === 3, `expected counter=3, got ${ctxNormal.counter}`);
+	assert(!resUnprintable.fallback && resUnprintable.ok === true, `unprintable awaited value must not fallback: ${JSON.stringify(resUnprintable)}`);
+	const resBadToStr = await vm.runInContext(
+		`(${evalInPageSrc})('counter++; Promise.resolve({ toJSON() { throw new Error("boom"); }, toString() { throw new Error("boom2"); } })', true)`,
+		ctxNormal,
+	);
+	assert(ctxNormal.counter === 4, `expected counter=4, got ${ctxNormal.counter}`);
+	assert(!resBadToStr.fallback && resBadToStr.ok === true && resBadToStr.valueJson === "[unprintable value]", `throwing serializer must not fallback: ${JSON.stringify(resBadToStr)}`);
+	assert(
+		bgSrc.includes("runDisconnectCleanup") && bgSrc.includes("await disconnectCleanup;"),
+		"reconnect paths must serialize behind disconnect cleanup (group restore + owned tab detach)",
+	);
 	// 16d. Password input value is never leaked by snapshotInPage or clickInPage.
 	const fakePw = {
 		tagName: "INPUT",
