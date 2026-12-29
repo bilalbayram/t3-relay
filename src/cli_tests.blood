@@ -1,27 +1,27 @@
 /// Unit tests for CLI parsing and hermetic extension installation.
 namespace t3_relay.cli_tests
 
-test "defaults to serve on 9224 in background mode with grouping opt-in" {
+test "defaults to serve on 9224 in background mode with t3/cyan tab group enabled" {
     let cmd = t3_relay.parse_args([], .None, .None)?
     match cmd {
         .Serve { cfg } => {
             assert cfg.port == 9224
             assert cfg.token.is_none()
             assert !cfg.verbose
-            assert cfg.group.is_none()
+            assert cfg.group is .Some(g) && g.title == "t3" && g.color == "cyan"
             assert cfg.background_mode
         },
         _ => assert false,
     }
 }
 
-test "parses classic bare port+token flags and opt-in --group / --allow-focus" {
-    let cmd = t3_relay.parse_args(["-p", "9333", "--token", "secret123", "--group", "--allow-focus", "-v"], .None, .None)?
+test "parses classic bare port+token flags and --no-group / --allow-focus overrides" {
+    let cmd = t3_relay.parse_args(["-p", "9333", "--token", "secret123", "--no-group", "--allow-focus", "-v"], .None, .None)?
     match cmd {
         .Serve { cfg } => {
             assert cfg.port == 9333
             assert cfg.token is .Some(t) && t == "secret123"
-            assert cfg.group is .Some(g) && g.title == "t3" && g.color == "cyan"
+            assert cfg.group.is_none()
             assert !cfg.background_mode
             assert cfg.verbose
         },

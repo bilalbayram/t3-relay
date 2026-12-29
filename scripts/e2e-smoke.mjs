@@ -93,8 +93,8 @@ try {
 	}
 	console.log("  [ok] install");
 
-	// 2. Start detached background daemon via `t3-relay start` (with --group to test grouping too)
-	const startOut = execFileSync(BIN, ["start", "-p", String(PORT), "--token", TOKEN, "--group", "-v"], {
+	// 2. Start detached background daemon via `t3-relay start` (grouping is enabled by default)
+	const startOut = execFileSync(BIN, ["start", "-p", String(PORT), "--token", TOKEN, "-v"], {
 		env,
 		encoding: "utf8",
 	});
@@ -337,6 +337,8 @@ try {
 		scriptRpcs.push(msg);
 		if (msg.op === "snapshotTab") {
 			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { url: "https://script.example/", title: "Silent Snapshot", text: "No banner", elements: [] } } }));
+		} else if (msg.op === "group") {
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { grouped: { "44": 701 } } }));
 		} else if (msg.op === "navigateTab") {
 			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { url: msg.url } }));
 		} else if (msg.op === "clickSelector") {
@@ -382,6 +384,8 @@ try {
 	const silentEval = (await runBin(["eval", "44", "document.title", "-p", String(PORT)])).trim();
 	assert(silentEval === '"silent-eval-ok"', `unexpected silent eval: ${silentEval}`);
 	assert(!scriptRpcs.some(r => r.op === "attach"), "debugger-free scripting path MUST NOT attach chrome.debugger!");
+	assert(scriptRpcs.some(r => r.op === "group" && r.tabIds.includes(44)), "scripting-driven tab must be grouped into relay tab group!");
+	assert(!scriptRpcs.some(r => r.op === "ungroup"), "sticky-grouped tab must NOT ungroup after one-shot CLI calls!");
 
 	// Strict-CSP eval transparently falls back to chrome.debugger!
 	const cspEval = (await runBin(["eval", "44", "CSP_BLOCK", "-p", String(PORT)])).trim();

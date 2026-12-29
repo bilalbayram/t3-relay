@@ -69,6 +69,7 @@ pub struct TabState {
     pub raw_cdp_dirty: bool,
     pub grouped: bool,
     pub grouping: bool,
+    pub sticky_claimed: bool,
     pub relay_group_id: Option<i64>,
     pub group_opt_out: bool,
     pub idle_detach_at: Option<u64>,
@@ -343,6 +344,7 @@ fn tab_state_from_snapshot(snap: t3_relay.protocol.TabSnapshot) -> TabState {
         raw_cdp_dirty: false,
         grouped: false,
         grouping: false,
+        sticky_claimed: false,
         relay_group_id: .None,
         group_opt_out: false,
         idle_detach_at: .None,
@@ -711,9 +713,10 @@ fn forward_to_tab(
         return
     }
     // Relay-private claim: marks the page this connection drives.
-    // Supports both `T3.claimTarget` and legacy `OMP.claimTarget`.
+    // Supports both `T3.claimTarget` (optional `{"sticky":true}`) and legacy `OMP.claimTarget`.
     if cmd.method == "T3.claimTarget" || cmd.method == "OMP.claimTarget" {
-        claim_tab(mut b, conn_id, tab_id, now_ms, mut out)
+        let sticky = t3_relay.protocol.raw_opt_bool(cmd.params_raw, "sticky") ?? false
+        claim_tab(mut b, conn_id, tab_id, sticky, now_ms, mut out)
         reply_ok(conn_id, cmd.id, cmd.session_id, "{}", mut out)
         return
     }
@@ -1169,7 +1172,9 @@ fn complete_rpc_ok(
             }
             let tid = snap.tab_id
             on_tab_upsert(mut b, snap, false, now_ms, mut out)
-            claim_tab(mut b, conn_id, tid, now_ms, mut out)
+            // Tabs created by the relay stay grouped across one-shot CLI/MCP calls
+            // until closed, dragged out by the user, or relay shutdown.
+            claim_tab(mut b, conn_id, tid, true, now_ms, mut out)
             if b.conns.contains(conn_id) {
                 reply_ok(conn_id, cdp_id, session_id, t3_relay.protocol.encode_target_id_obj(page_target_id(tid)), mut out)
             }
@@ -1202,8 +1207,10 @@ fn complete_rpc_ok(
                     let t = tab
                     t.grouping = false
                     if grouped.get_view(tid) is .Some(gid) {
+                        let group_id = gid.to_owned()
                         t.grouped = true
-                        t.relay_group_id = .Some(gid.to_owned())
+                        t.relay_group_id = .Some(group_id)
+                        out.push(.Log { message: "tab grouped (tab=$tid, group=$group_id)" })
                     }
                     b.tabs.insert(tid, move t)
                 }
@@ -1451,6 +1458,7 @@ fn on_tab_upsert(
                 if t.relay_group_id is .Some(rgid) {
                     if snap.group_id != rgid {
                         t.grouped = false
+                        t.sticky_claimed = false
                         t.group_opt_out = true
                     }
                 }
@@ -1547,8 +1555,15 @@ fn on_tab_upsert(
 
 // ---- Tab claiming & serialized grouping -------------------------------------
 
-fn claim_tab(mut b: RelayBridge, conn_id: u64, tab_id: i64, now_ms: u64, mut out: Vec<BridgeAction>) {
+fn claim_tab(mut b: RelayBridge, conn_id: u64, tab_id: i64, sticky: bool, now_ms: u64, mut out: Vec<BridgeAction>) {
     if !b.tabs.contains(tab_id) { return }
+    if sticky {
+        if b.tabs.remove(tab_id) is .Some(tab) {
+            let t = tab
+            t.sticky_claimed = true
+            b.tabs.insert(tab_id, move t)
+        }
+    }
     if b.conns.remove(conn_id) is .Some(conn) {
         let c = conn
         if c.claims.insert(tab_id) {
@@ -1560,6 +1575,9 @@ fn claim_tab(mut b: RelayBridge, conn_id: u64, tab_id: i64, now_ms: u64, mut out
 }
 
 fn is_claimed(b: RelayBridge, tab_id: i64) -> bool {
+    if b.tabs.get_view(tab_id) is .Some(tab) {
+        if tab.sticky_claimed { return true }
+    }
     for cid in b.conns.keys_view() {
         if b.conns.get_view(cid) is .Some(conn) {
             if conn.claims.contains(tab_id) { return true }
@@ -2086,6 +2104,8 @@ fn handle_direct_scripting_command(
         reply_error(conn_id, cmd.id, .None, "No target with id $shown", CDP_ERROR_SERVER, mut out)
         return
     }
+    // Group tabs actively driven via CLI/MCP scripting under the relay tab group.
+    claim_tab(mut b, conn_id, parsed.tab_id, true, now_ms, mut out)
     let wake = t3_relay.protocol.raw_opt_bool(cmd.params_raw, "wake") ?? true
     b.rpc_seq += 1
     let rpc_id = b.rpc_seq

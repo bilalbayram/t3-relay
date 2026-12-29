@@ -98,7 +98,7 @@ Please ask before auto-submitting from an agent, and file issues at:
 - **No focus stealing:** Downstream `Page.bringToFront` and `Target.activateTarget` are translated into `Page.setWebLifecycleState("active")` + `Emulation.setFocusEmulationEnabled(true)` instead of raising OS windows (pass `forceFocus: true` or run `t3-relay activate <target>` when you intentionally want to bring a tab to the user, e.g. for 2FA/CAPTCHA; pass `--allow-focus` to disable this guard).
 - **Debugger-free hybrid path:** `navigate` (`chrome.tabs.update`), `snapshot`, `click`, `type_text` (`chrome.scripting` ISOLATED world), and non-strict-CSP `eval_js` run **without attaching `chrome.debugger`**, so stock Chrome never shows the `"T3 Browser Relay" started debugging this browser` infobar for common agent loops. Strict-CSP `eval_js`, `screenshot`, and raw `/cdp` clients transparently fall back to `chrome.debugger` with a 30-second idle soft-detach TTL (preventing both attachment leaks and 5-second banner jitter).
 - **Background screenshots & Helium tab freezing:** Before capturing an inactive tab, `t3-relay` unfreezes the page (`Page.setWebLifecycleState("active")` — essential for Helium's `kInfiniteTabsFreezing`) and enables `Emulation.setFocusEmulationEnabled(true)` so Chromium/macOS composites a fresh surface without stealing focus.
-- **Zero tab-strip churn:** Tab grouping is opt-in (`--group`), and `click`/`type` never scroll or move DOM focus unless `--scroll`/`--focus` is requested.
+- **Sticky debug tab group (`t3` / cyan):** Tabs opened or driven by `t3-relay` are automatically grouped under a colored `t3` tab group (customizable via `--group-title` / `--group-color`, or disabled with `--no-group`) and stay grouped across one-shot CLI/MCP commands without flickering. Pinned tabs and your own tab groups are never touched, dragging a tab out opts it out permanently, and `click`/`type` never scroll or move DOM focus unless `--scroll`/`--focus` is requested.
 - **Optional 100% banner-free full CDP on stock Chrome:** Launch Chrome/Helium with `--silent-debugger-extension-api` (`open -a "Google Chrome" --args --silent-debugger-extension-api`) to suppress Chromium's debugger banner even during `screenshot` or Playwright `/cdp` sessions. (Helium already shrinks the warning into a compact location-bar icon by default.)
 
 ## Discarded / Sleeping Tabs
@@ -137,6 +137,6 @@ Zero external dependencies — built purely on Blood `std`:
 make sync-assets   # Regenerate src/assets.blood after editing extension/
 make check         # blood check
 make lint          # blood lint
-make test          # blood test (72 unit/parity/asset-sync tests)
+make test          # blood test (73 unit/parity/asset-sync tests)
 make smoke         # Release build + 16-stage live E2E suite (daemon, 2 MiB shot, discarded tabs, CLI, MCP, worker helpers)
 ```

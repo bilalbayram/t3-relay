@@ -1018,3 +1018,43 @@ test "late focus enable ACK for disconnected tab B preserves active tab A focus 
     }
     assert saw_a_disable
 }
+
+test "relay-created and scripting-driven tabs stay sticky-grouped after one-shot client closes" {
+    let h = Harness.new(default_group())
+    let actions: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.ext_connected(1, mut actions)
+    let t1 = tab_json(1, "https://one.example/", false, -1)
+    let hello = "{\"t\":\"hello\",\"userAgent\":\"ua\",\"browserVersion\":\"Chrome/159.0.0.0\",\"tabs\":[$t1],\"attachedTabIds\":[],\"capabilities\":[\"background\",\"scripting\"]}"
+    h.bridge.ext_message(1, hello, h.now_ms, mut actions)
+    h.drain(move actions)
+
+    // 1. One-shot open_tab creates tab 9 -> groups it and does NOT ungroup when client closes!
+    let c_open = h.connect_cdp()
+    h.send_cdp(c_open, r#"{"id":1,"method":"Target.createTarget","params":{"url":"https://new.example/","background":true}}"#)
+    h.ack_op(1, "createTab", "{\"tab\":${tab_json(9, "https://new.example/", false, -1)}}")
+    assert h.rpcs_of("group").len() == 1
+    assert h.rpcs_of("group")[0].contains("\"tabIds\":[9]")
+    h.ack_op(1, "group", r#"{"grouped":{"9":500}}"#)
+    let a_close1: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(c_open, h.now_ms, mut a_close1)
+    h.drain(move a_close1)
+    assert h.rpcs_of("ungroup").is_empty()
+
+    // 2. One-shot T3.snapshot on tab 1 -> groups it and stays grouped after client closes!
+    let c_snap = h.connect_cdp()
+    h.send_cdp(c_snap, r#"{"id":2,"method":"T3.snapshot","params":{"targetId":"PAGE1","wake":true}}"#)
+    assert h.rpcs_of("group").len() == 2
+    assert h.rpcs_of("group")[1].contains("\"tabIds\":[1]")
+    h.ack_op(1, "group", r#"{"grouped":{"1":500}}"#)
+    h.ack_op(1, "snapshotTab", r#"{"result":{"url":"https://one.example/","title":"One","text":"Hi","elements":[]}}"#)
+    let a_close2: Vec<t3_relay.bridge.BridgeAction> = []
+    h.bridge.cdp_closed(c_snap, h.now_ms, mut a_close2)
+    h.drain(move a_close2)
+    assert h.rpcs_of("ungroup").is_empty()
+
+    // 3. Dragging tab 1 out of group 500 still permanently opts it out.
+    h.send_ext(1, "{\"t\":\"tabUpdated\",\"tab\":${tab_json(1, "https://one.example/", false, -1)}}")
+    let c_snap2 = h.connect_cdp()
+    h.send_cdp(c_snap2, r#"{"id":3,"method":"T3.snapshot","params":{"targetId":"PAGE1","wake":true}}"#)
+    assert h.rpcs_of("group").len() == 2
+}

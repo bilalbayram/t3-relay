@@ -835,7 +835,7 @@ priv fn attach_tab(
     let session_id = parse_required_str(res, "sessionId", "Target.attachToTarget")?
     if claim {
         try {
-            let _ = conn.send_command("T3.claimTarget", .Some(session_id.clone()), .None)?
+            let _ = conn.send_command("T3.claimTarget", .Some(session_id.clone()), .Some(r#"{"sticky":true}"#))?
         } catch {
             err => {
                 detach_tab(mut conn, session_id)
@@ -1130,7 +1130,7 @@ pub fn navigate_tab(
     }
 
     let sid = try {
-        attach_tab(mut conn, tab.id, false)?
+        attach_tab(mut conn, tab.id, true)?
     } catch {
         err => {
             conn.close()
@@ -1191,7 +1191,7 @@ pub fn eval_js(
     }
 
     let sid = try {
-        attach_tab(mut conn, tab.id, false)?
+        attach_tab(mut conn, tab.id, true)?
     } catch {
         err => {
             conn.close()
@@ -1234,7 +1234,7 @@ pub fn screenshot_base64(
     let tab = resolve_tab(port, target)?
     let conn = CdpConn.connect(port)?
     let sid = try {
-        attach_tab(mut conn, tab.id, false)?
+        attach_tab(mut conn, tab.id, true)?
     } catch {
         err => {
             conn.close()
@@ -1372,7 +1372,7 @@ pub fn snapshot_tab(
     }
 
     let sid = try {
-        attach_tab(mut conn, tab.id, false)?
+        attach_tab(mut conn, tab.id, true)?
     } catch {
         err => {
             conn.close()
@@ -1434,7 +1434,7 @@ pub fn click_selector(
     }
 
     let sid = try {
-        attach_tab(mut conn, tab.id, false)?
+        attach_tab(mut conn, tab.id, true)?
     } catch {
         err => {
             conn.close()
@@ -1510,7 +1510,7 @@ pub fn type_selector(
     }
 
     let sid = try {
-        attach_tab(mut conn, tab.id, false)?
+        attach_tab(mut conn, tab.id, true)?
     } catch {
         err => {
             conn.close()

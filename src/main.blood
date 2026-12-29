@@ -24,7 +24,7 @@
 ///   t3-relay mcp [-p PORT]
 namespace t3_relay
 
-pub const VERSION: str = "0.2.1"
+pub const VERSION: str = "0.2.2"
 pub const DEFAULT_GROUP_TITLE: str = "t3"
 pub const DEFAULT_GROUP_COLOR: str = "cyan"
 pub const DEFAULT_ENSURE_WAIT_MS: u64 = 5_000
@@ -129,10 +129,10 @@ pub fn usage_text() -> str {
       -t, --token SECRET       Shared secret required on /ext?token=... (env: T3_RELAY_TOKEN)
           --background         Non-intrusive background mode (default: on; never steals focus)
           --allow-focus        Allow downstream CDP commands to raise windows/switch tabs
-          --group              Gather claimed tabs into a Chrome/Helium tab group (default: off)
-          --no-group           Disable tab grouping (default)
-          --group-title TITLE  Tab group title when --group is enabled (default: t3)
-          --group-color COLOR  Tab group color when --group is enabled (default: cyan)
+          --group              Gather relay tabs into a Chrome/Helium tab group (default: on)
+          --no-group           Disable tab grouping
+          --group-title TITLE  Tab group title (default: t3)
+          --group-color COLOR  Tab group color (default: cyan)
           --no-auto-start      Do not auto-start the relay daemon on browser/MCP commands
           --wait MS            Extension connect timeout for `ensure` (default: 5000)
           --dir PATH           Target directory for `t3-relay install`
@@ -233,7 +233,7 @@ pub fn parse_args(
         }
     }
 
-    let group_enabled = saved.group_enabled ?? false
+    let group_enabled = saved.group_enabled ?? true
     let background_mode = saved.background_mode ?? true
     let group_title = match saved.group_title {
         .Some(t) => t.clone(),
