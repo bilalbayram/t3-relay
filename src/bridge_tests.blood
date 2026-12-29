@@ -1124,6 +1124,7 @@ test "late GroupBatch ACK after raw client disconnect immediately ungroups and r
     let a_close: Vec<t3_relay.bridge.BridgeAction> = []
     h.bridge.cdp_closed(c1, h.now_ms, mut a_close)
     h.drain(move a_close)
+    h.ack_op(1, "detach", "{}")
     // Late group ACK arrives -> bridge must immediately emit ungroup!
     h.ack_op(1, "group", r#"{"grouped":{"4":610}}"#)
     assert h.rpcs_of("ungroup").len() == 1
@@ -1132,6 +1133,7 @@ test "late GroupBatch ACK after raw client disconnect immediately ungroups and r
     // and closing c2 MUST still ungroup tab 4 (not promoted to sticky!).
     let c2 = h.connect_cdp()
     let s4b = h.attach_page(1, c2, 4)
+    assert !s4b.is_empty()
     h.send_cdp(c2, "{\"id\":41,\"sessionId\":\"$s4b\",\"method\":\"T3.claimTarget\"}")
     h.ack_op(1, "group", r#"{"grouped":{"4":610}}"#)
     let actions: Vec<t3_relay.bridge.BridgeAction> = []

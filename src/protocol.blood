@@ -705,7 +705,7 @@ pub fn encode_version_info(browser: str, user_agent: str, ws_url: str) -> str {
     push_kv_str(mut out, "V8-Version", "", true)
     push_kv_str(mut out, "WebKit-Version", "", true)
     push_kv_str(mut out, "webSocketDebuggerUrl", ws_url, true)
-    push_kv_str(mut out, "t3RelayVersion", "0.2.3", true)
+    push_kv_str(mut out, "t3RelayVersion", "0.2.4", true)
     out.push_byte('}')
     finish_json(move out)
 }

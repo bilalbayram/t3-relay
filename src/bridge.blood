@@ -1679,6 +1679,7 @@ fn sync_tab_grouping(mut b: RelayBridge, tab_id: i64, now_ms: u64, mut out: Vec<
         if b.tabs.remove(tab_id) is .Some(tab) {
             let t = tab
             t.grouped = false
+            t.group_id = -1
             t.relay_group_id = .None
             b.tabs.insert(tab_id, move t)
         }
