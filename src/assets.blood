@@ -7,7 +7,7 @@ namespace t3_relay.assets
 pub const MANIFEST_JSON: str = r##"{
 	"manifest_version": 3,
 	"name": "T3 Browser Relay",
-	"version": "0.2.4",
+	"version": "0.3.0",
 	"description": "Connects your Chrome or Helium tabs to a local t3-relay CDP server.",
 	"permissions": ["debugger", "tabs", "tabGroups", "scripting", "storage", "alarms"],
 	"host_permissions": ["<all_urls>"],
@@ -328,17 +328,19 @@ function snapshotInPage() {
 	);
 	const elements = [];
 	for (const el of nodes) {
-		if (elements.length >= 60) break;
-		if (!visible(el)) continue;
+		const file = el.tagName === "INPUT" && el.type === "file";
+		if (elements.length >= 80) break;
+		if (!file && (elements.length >= 60 || !visible(el))) continue;
 		const tag = el.tagName.toLowerCase();
 		const role = el.getAttribute("role") || "";
 		const inputType = tag === "input" ? String(el.type || "").toLowerCase() : "";
-		const safeValue = inputType === "password" || inputType === "hidden" ? "" : el.value || "";
+		const safeValue = file || inputType === "password" || inputType === "hidden" ? "" : el.value || "";
 		const label = clean(
 			el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || safeValue || el.getAttribute("title") || "",
 			120,
 		);
 		const entry = { tag, role, text: label, selector: cssSelector(el) };
+		if (file) Object.assign(entry, { accept: el.accept, multiple: el.multiple, hidden: !visible(el) });
 		if (tag === "a" && el.href) entry.href = el.href;
 		if ((tag === "input" || tag === "button") && el.type) entry.type = el.type;
 		elements.push(entry);
@@ -387,6 +389,54 @@ function typeInPage(selector, text, clearFirst, scroll, focus) {
 		return { ok: true, value: { typed: true, tag, length: next.length } };
 	}
 	return { ok: false, error: "Element is not editable: " + tag };
+}
+
+function selectInPage({ selector, value, label, index }) {
+	const el = document.querySelector(selector);
+	if (!el) return { error: "Element not found: " + selector };
+	if (!(el instanceof HTMLSelectElement)) return { error: "Expected a <select>: " + selector };
+	const options = Array.from(el.options);
+	const option = options.find(o => value !== undefined ? o.value === value :
+		label !== undefined ? o.label.trim() === label.trim() : o.index === index);
+	if (!option) {
+		const available = options.slice(0, 20).map(o => [o.index, o.value, o.label.trim()]);
+		return { error: "Option not found. Available [index, value, label]: " + JSON.stringify(available) };
+	}
+	if (el.matches(":disabled") || option.matches(":disabled")) return { error: "Select or option is disabled" };
+	const result = { selected: true, value: option.value, label: option.label.trim(), index: option.index };
+	if (el.multiple) {
+		option.selected = true;
+	} else {
+		Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, option.value);
+		// The value setter picks the first duplicate even for an explicit index.
+		if (el.selectedIndex !== option.index) el.selectedIndex = option.index;
+	}
+	el.dispatchEvent(new Event("input", { bubbles: true }));
+	el.dispatchEvent(new Event("change", { bubbles: true }));
+	return { value: result };
+}
+
+function uploadInPage({ selector, files }) {
+	const el = document.querySelector(selector);
+	if (!el) return { error: "Element not found: " + selector };
+	if (!(el instanceof HTMLInputElement) || el.type !== "file") return { error: 'Expected <input type="file">: ' + selector };
+	if (!el.multiple && files.length > 1) return { error: "File input does not allow multiple files" };
+	// Request CDP only before dispatching events. Never repeat an upload after a handler runs.
+	try {
+		const transfer = new DataTransfer();
+		for (const { name, type, data } of files) {
+			const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(data) :
+				Uint8Array.from(atob(data), ch => ch.charCodeAt(0));
+			transfer.items.add(new File([bytes], name, { type }));
+		}
+		el.files = transfer.files;
+		if (el.files.length !== files.length) return { fallback: true, reason: "FileList assignment failed" };
+	} catch {
+		return { fallback: true, reason: "DataTransfer unavailable" };
+	}
+	el.dispatchEvent(new Event("input", { bubbles: true }));
+	el.dispatchEvent(new Event("change", { bubbles: true }));
+	return { value: { uploaded: true, count: files.length } };
 }
 
 function evalInPage(expression, awaitPromise) {
@@ -513,7 +563,29 @@ async function runRpc(msg, socket) {
 				}
 				await wakeTabIfDiscarded(msg.tabId);
 			}
-			await chrome.debugger.attach({ tabId: msg.tabId }, "1.3");
+			const target = { tabId: msg.tabId };
+			// A lost attach reply can leave our own debugger live. Probe ownership
+			// without detaching any other debugger or running page code.
+			if (ownAttachedTabs.has(msg.tabId)) {
+				try {
+					await chrome.debugger.sendCommand(target, "Page.getFrameTree");
+					return {};
+				} catch (err) {
+					if (!/not attached/i.test(String(err))) throw err;
+					ownAttachedTabs.delete(msg.tabId);
+				}
+			}
+			try {
+				await chrome.debugger.attach(target, "1.3");
+			} catch (err) {
+				// During a redirect Chrome may briefly have no attachable renderer.
+				// Only retry a live, navigating tab, never a denial or conflict.
+				const current = await chrome.tabs.get(msg.tabId);
+				if (current.status !== "loading" || /denied|another debugger|restricted|permission/i.test(String(err))) throw err;
+				await new Promise(resolve => setTimeout(resolve, 150));
+				if (socket && ws !== socket) throw new Error("relay socket closed during attach");
+				await chrome.debugger.attach(target, "1.3");
+			}
 			if (socket && (ws !== socket || socket.readyState !== WebSocket.OPEN)) {
 				await chrome.debugger.detach({ tabId: msg.tabId }).catch(() => {});
 				throw new Error("relay socket closed during attach");
@@ -534,11 +606,18 @@ async function runRpc(msg, socket) {
 			}
 			return {};
 		case "send":
-			return await chrome.debugger.sendCommand(
-				msg.sessionId ? { tabId: msg.tabId, sessionId: msg.sessionId } : { tabId: msg.tabId },
-				msg.method,
-				msg.params,
-			);
+			try {
+				return await chrome.debugger.sendCommand(
+					msg.sessionId ? { tabId: msg.tabId, sessionId: msg.sessionId } : { tabId: msg.tabId },
+					msg.method,
+					msg.params,
+				);
+			} catch (err) {
+				if (!msg.sessionId && /not attached/i.test(String(err)) && ownAttachedTabs.delete(msg.tabId)) {
+					post({ t: "detached", tabId: msg.tabId, reason: "not_attached" });
+				}
+				throw err;
+			}
 		case "createTab": {
 			const createProps = { url: msg.url, active: msg.background === false };
 			if (typeof msg.windowId === "number") createProps.windowId = msg.windowId;
@@ -608,6 +687,18 @@ async function runRpc(msg, socket) {
 			if (!exec.executed) return exec;
 			const out = exec.value;
 			if (!out || out.ok !== true) throw new Error(out?.error || "type failed");
+			return { result: out.value };
+		}
+		case "selectOption":
+		case "uploadFile": {
+			const notReady = await ensureScriptingReady(msg.tabId, msg.wake !== false);
+			if (notReady) return notReady;
+			const func = msg.op === "selectOption" ? selectInPage : uploadInPage;
+			const exec = await runScripting(msg.tabId, "ISOLATED", func, [msg.args]);
+			if (!exec.executed) return exec;
+			const out = exec.value;
+			if (out?.fallback) return out;
+			if (!out?.value) throw new Error(out?.error || msg.op + " failed");
 			return { result: out.value };
 		}
 		case "evalTab": {

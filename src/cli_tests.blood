@@ -172,3 +172,23 @@ test "embedded assets stay byte-for-byte in sync with extension/ on disk" {
         assert std.sys.Fs.read_text("extension/options.js")? == t3_relay.assets.OPTIONS_JS
     }
 }
+
+test "release metadata matches the embedded extension, CLI, MCP and protocol" {
+    provide { std.sys.Host } {
+        let pkg = std.sys.Fs.read_text("package.blood")?
+        assert pkg.contains("version: \"${t3_relay.VERSION}\"")
+        assert std.json.Cursor.new(t3_relay.assets.MANIFEST_JSON).field("version")?.as_str()? == t3_relay.VERSION
+        assert t3_relay.mcp.SERVER_VERSION == t3_relay.VERSION
+        let info = t3_relay.protocol.encode_version_info("test", "test", "test")
+        assert std.json.Cursor.new(info).field("t3RelayVersion")?.as_str()? == t3_relay.VERSION
+    }
+}
+
+test "form commands preserve empty values, zero index and file order" {
+    let empty = t3_relay.parse_args(["select", "active", "#s", "--value", ""], .None, .None)?
+    assert empty is .Form { action: .Value { value }, .. } && value.is_empty()
+    let first = t3_relay.parse_args(["select_option", "42", "#s", "--index", "0"], .None, .None)?
+    assert first is .Form { action: .Index { index: 0 }, .. }
+    let upload = t3_relay.parse_args(["upload_file", "42", "#f", "/one file", "/two"], .None, .None)?
+    assert upload is .Form { action: .Upload { files }, .. } && files.len() == 2 && files[0] == "/one file" && files[1] == "/two"
+}

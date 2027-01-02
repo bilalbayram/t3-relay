@@ -62,7 +62,6 @@ pub struct TabState {
     pub group_id: i64,
     pub discarded: bool,
     pub attached: bool,
-    pub banned: bool,
     pub announced: bool,
     pub attaching: bool,
     pub detaching: bool,
@@ -298,7 +297,6 @@ pub fn is_ineligible_url(url: str) -> bool {
 }
 
 fn is_eligible(tab: TabState) -> bool {
-    if tab.banned { return false }
     !is_ineligible_url(tab.url)
 }
 
@@ -337,7 +335,6 @@ fn tab_state_from_snapshot(snap: t3_relay.protocol.TabSnapshot) -> TabState {
         group_id: snap.group_id,
         discarded: snap.discarded,
         attached: false,
-        banned: false,
         announced: false,
         attaching: false,
         detaching: false,
@@ -1056,6 +1053,8 @@ fn handle_browser_command(
     if cmd.method == "T3.navigate"
         || cmd.method == "T3.snapshot"
         || cmd.method == "T3.click"
+        || cmd.method == "T3.selectOption"
+        || cmd.method == "T3.uploadFile"
         || cmd.method == "T3.type"
         || cmd.method == "T3.eval"
     {
@@ -1282,18 +1281,13 @@ fn complete_rpc_err(
 ) {
     match cont {
         .AttachTab { tab_id } => {
-            out.push(.Log { message: "attach failed (tab=$tab_id): $err_msg" })
-            let is_transient = err_msg.contains("discarded")
-                || err_msg.contains("disconnected")
-                || err_msg.contains("replaced")
+            out.push(.Log { message: "attach failed (tab=$tab_id)" })
             if b.tabs.remove(tab_id) is .Some(tab) {
                 let t = tab
                 t.attaching = false
-                // Never permanently ban a tab due to discarded sleep or extension reconnect.
-                if !is_transient { t.banned = true }
                 b.tabs.insert(tab_id, move t)
             }
-            resolve_attach_waiters(mut b, tab_id, false, now_ms, mut out)
+            resolve_attach_waiters(mut b, tab_id, false, now_ms, mut out, err_msg)
         },
         .DetachTab { tab_id } => {
             out.push(.Log { message: "detach failed (tab=$tab_id): $err_msg" })
@@ -1460,13 +1454,9 @@ fn on_tab_detached(
     t.detaching = false
     t.raw_cdp_dirty = false
     t.idle_detach_at = .None
-    // Do not ban on transient reattach failures; non-transient attach errors already set banned.
-    if reason != "reattach_failed" {
-        t.banned = true
-    }
     b.tabs.insert(tab_id, move t)
     sync_tab_grouping(mut b, tab_id, now_ms, mut out)
-    retract_tab(mut b, tab_id, mut out)
+    clear_tab_sessions(mut b, tab_id, false, mut out)
 }
 
 fn on_tab_removed(mut b: RelayBridge, tab_id: i64, mut out: Vec<BridgeAction>) {
@@ -1474,7 +1464,7 @@ fn on_tab_removed(mut b: RelayBridge, tab_id: i64, mut out: Vec<BridgeAction>) {
     if b.focus_emulated_tab is .Some(cur) {
         if cur == tab_id { b.focus_emulated_tab = .None }
     }
-    retract_tab(mut b, tab_id, mut out)
+    clear_tab_sessions(mut b, tab_id, true, mut out)
     let _ = b.tabs.remove(tab_id)
     let conn_ids: Vec<u64> = []
     for cid in b.conns.keys_view() { conn_ids.push(cid) }
@@ -1503,7 +1493,6 @@ fn on_tab_upsert(
         },
         .Some(prev) => {
             let t = prev
-            if t.url != snap.url || (t.discarded && !snap.discarded) { t.banned = false }
             // User dragging tab out of the relay group is a permanent opt-out.
             if t.grouped {
                 if t.relay_group_id is .Some(rgid) {
@@ -1583,7 +1572,7 @@ fn on_tab_upsert(
         return
     }
     if !eligible && was_announced {
-        retract_tab(mut b, tid, mut out)
+        clear_tab_sessions(mut b, tid, true, mut out)
         return
     }
     if eligible && was_announced {
@@ -1740,7 +1729,9 @@ fn drain_group_queue(mut b: RelayBridge, now_ms: u64, mut out: Vec<BridgeAction>
 
 // ---- Session & attach bookkeeping -------------------------------------------
 
-fn retract_tab(mut b: RelayBridge, tab_id: i64, mut out: Vec<BridgeAction>) {
+// Losing the debugger invalidates sessions, but only removal or a restricted URL
+// destroys the discovery targets. An explicit attach may retry on the same tab.
+fn clear_tab_sessions(mut b: RelayBridge, tab_id: i64, destroy: bool, mut out: Vec<BridgeAction>) {
     let was_announced = match b.tabs.remove(tab_id) {
         .Some(tab) => {
             let t = tab
@@ -1749,7 +1740,7 @@ fn retract_tab(mut b: RelayBridge, tab_id: i64, mut out: Vec<BridgeAction>) {
             }
             t.real_sessions = Set.new()
             let ann = t.announced
-            t.announced = false
+            if destroy { t.announced = false }
             b.tabs.insert(tab_id, move t)
             ann
         },
@@ -1773,7 +1764,7 @@ fn retract_tab(mut b: RelayBridge, tab_id: i64, mut out: Vec<BridgeAction>) {
             let params = t3_relay.protocol.encode_detached_params(ts, tab_target_id(tab_id))
             emit_event(cid, "Target.detachedFromTarget", .Some(params), .None, mut out)
         }
-        if c.discover && was_announced {
+        if destroy && c.discover && was_announced {
             emit_event(cid, "Target.targetDestroyed", .Some(t3_relay.protocol.encode_target_id_obj(page_target_id(tab_id))), .None, mut out)
             emit_event(cid, "Target.targetDestroyed", .Some(t3_relay.protocol.encode_target_id_obj(tab_target_id(tab_id))), .None, mut out)
         }
@@ -1864,15 +1855,15 @@ fn start_queued_attach_if_needed(mut b: RelayBridge, tab_id: i64, now_ms: u64, m
         .None => (false, false),
     }
     if !has_waiters { return }
-    let (banned, attaching, detaching) = match b.tabs.get_view(tab_id) {
-        .Some(tab) => (tab.banned, tab.attaching, tab.detaching),
+    let (restricted, attaching, detaching) = match b.tabs.get_view(tab_id) {
+        .Some(tab) => (!is_eligible(tab), tab.attaching, tab.detaching),
         .None => {
             resolve_attach_waiters(mut b, tab_id, false, now_ms, mut out)
             return
         },
     }
     if attaching || detaching { return }
-    if banned || b.ext_socket_id.is_none() {
+    if restricted || b.ext_socket_id.is_none() {
         resolve_attach_waiters(mut b, tab_id, false, now_ms, mut out)
         return
     }
@@ -2186,6 +2177,12 @@ fn handle_direct_scripting_command(
             selector,
             t3_relay.protocol.ClickRpcOpts { scroll, focus, wake },
         ))
+    } else if cmd.method == "T3.selectOption" || cmd.method == "T3.uploadFile" {
+        let action = if cmd.method == "T3.selectOption" { "selectOption" } else { "uploadFile" }
+        // Pass the form arguments as a nested object. Never interpret file paths in
+        // the WebSocket server or let client arguments override the RPC envelope.
+        let params = cmd.params_raw ?? "{}"
+        (action, t3_relay.protocol.encode_rpc_form(rpc_id, parsed.tab_id, action, params, wake))
     } else if cmd.method == "T3.type" {
         let .Some(selector) = t3_relay.protocol.raw_opt_str(cmd.params_raw, "selector") else {
             reply_error(conn_id, cmd.id, .None, "T3.type missing 'selector'", CDP_ERROR_SERVER, mut out)
@@ -2259,10 +2256,10 @@ fn ensure_attached(
     now_ms: u64,
     mut out: Vec<BridgeAction>,
 ) {
-    let (attached, banned, attaching, detaching, dirty_pending_detach) = match b.tabs.get_view(tab_id) {
+    let (attached, restricted, attaching, detaching, dirty_pending_detach) = match b.tabs.get_view(tab_id) {
         .Some(tab) => (
             tab.attached,
-            tab.banned,
+            !is_eligible(tab),
             tab.attaching,
             tab.detaching,
             tab.raw_cdp_dirty && tab.idle_detach_at.is_some(),
@@ -2286,7 +2283,7 @@ fn ensure_attached(
         deliver_attach_waiter(mut b, move waiter, true, now_ms, mut out)
         return
     }
-    if banned || b.ext_socket_id.is_none() {
+    if restricted || b.ext_socket_id.is_none() {
         deliver_attach_waiter(mut b, move waiter, false, now_ms, mut out)
         return
     }
@@ -2319,10 +2316,11 @@ fn resolve_attach_waiters(
     ok: bool,
     now_ms: u64,
     mut out: Vec<BridgeAction>,
+    reason: str = "debugger unavailable",
 ) {
     let .Some(waiters) = b.attach_waiters.remove(tab_id) else { return }
     for w in move waiters {
-        deliver_attach_waiter(mut b, move w, ok, now_ms, mut out)
+        deliver_attach_waiter(mut b, move w, ok, now_ms, mut out, reason)
     }
 }
 
@@ -2332,6 +2330,7 @@ fn deliver_attach_waiter(
     ok: bool,
     now_ms: u64,
     mut out: Vec<BridgeAction>,
+    reason: str = "debugger unavailable",
 ) {
     match waiter {
         .AutoAttachBatch { batch_id } => {
@@ -2347,9 +2346,7 @@ fn deliver_attach_waiter(
                     .Some(tab) => tab.attached && !tab.detaching && !(tab.raw_cdp_dirty && tab.idle_detach_at.is_some()),
                     .None => false,
                 }
-                if !is_att {
-                    retract_tab(mut b, tid, mut out)
-                } else if b.conns.contains(cur.conn_id) {
+                if is_att && b.conns.contains(cur.conn_id) {
                     emit_tab_attached(mut b, cur.conn_id, tid, mut out)
                 }
             }
@@ -2359,12 +2356,8 @@ fn deliver_attach_waiter(
         },
         .SingleAttach { conn_id, cdp_id, session_id, kind, tab_id } => {
             if !b.conns.contains(conn_id) { return }
-            let url = match b.tabs.get_view(tab_id) {
-                .Some(tab) => tab.url.clone(),
-                .None => "",
-            }
             if !ok {
-                reply_error(conn_id, cdp_id, session_id, "Cannot attach to tab $tab_id ($url)", CDP_ERROR_SERVER, mut out)
+                reply_error(conn_id, cdp_id, session_id, "Cannot attach to tab $tab_id: $reason", CDP_ERROR_SERVER, mut out)
                 return
             }
             let info_opt: Option<t3_relay.protocol.TargetInfo> = match b.tabs.get_view(tab_id) {

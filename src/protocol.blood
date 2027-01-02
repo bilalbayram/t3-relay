@@ -507,6 +507,21 @@ pub fn encode_rpc_type_selector(
     finish_json(move out)
 }
 
+/// Forward form fields (including potentially large base64 strings) without decoding them.
+pub fn encode_rpc_form(id: u64, tab_id: i64, op: str, params: str, wake: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(96 + params.len())
+    out.push_byte('{')
+    push_kv_str(mut out, "t", "rpc", false)
+    push_kv_u64(mut out, "id", id, true)
+    push_kv_str(mut out, "op", op, true)
+    push_kv_i64(mut out, "tabId", tab_id, true)
+    push_kv_bool(mut out, "wake", wake, true)
+    out.push_str(r#","args":"#)
+    out.push_str(params)
+    out.push_byte('}')
+    finish_json(move out)
+}
+
 /// Encodes `{"t":"rpc","id":N,"op":"evalTab","tabId":T,"expression":...,"awaitPromise":...,"wake":...}`.
 pub fn encode_rpc_eval_tab(
     id: u64,
@@ -705,7 +720,7 @@ pub fn encode_version_info(browser: str, user_agent: str, ws_url: str) -> str {
     push_kv_str(mut out, "V8-Version", "", true)
     push_kv_str(mut out, "WebKit-Version", "", true)
     push_kv_str(mut out, "webSocketDebuggerUrl", ws_url, true)
-    push_kv_str(mut out, "t3RelayVersion", "0.2.4", true)
+    push_kv_str(mut out, "t3RelayVersion", t3_relay.VERSION, true)
     out.push_byte('}')
     finish_json(move out)
 }

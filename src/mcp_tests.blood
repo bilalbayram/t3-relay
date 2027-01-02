@@ -36,7 +36,7 @@ test "notifications return None and ping returns empty object" {
     }
 }
 
-test "tools/list advertises all 12 browser tools as valid JSON" {
+test "tools/list advertises all 14 browser tools as valid JSON" {
     provide { std.sys.Host } {
         let reply = t3_relay.mcp.handle_message(test_cfg(), false, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         let .Some(body) = reply else { assert false; return }
@@ -53,11 +53,13 @@ test "tools/list advertises all 12 browser tools as valid JSON" {
                 },
             }
         }
-        assert count == 12
+        assert count == 14
         assert body.contains("\"relay_doctor\"")
         assert body.contains("\"eval_js\"")
         assert body.contains("\"screenshot\"")
         assert body.contains("\"snapshot\"")
+        assert body.contains("\"select_option\"")
+        assert body.contains("\"upload_file\"")
         assert body.contains("\"list_tabs\"")
     }
 }

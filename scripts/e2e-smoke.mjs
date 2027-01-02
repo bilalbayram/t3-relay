@@ -18,6 +18,7 @@
  *   - Duplicate-bind adoption (`EADDRINUSE` -> adopt live relay)
  *   - `t3-relay status [--json]`, `t3-relay tabs [--json]`, and `t3-relay stop`
  */
+import { rejects } from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -331,6 +332,10 @@ try {
 		extWs2.onerror = rej;
 	});
 	const scriptRpcs = [];
+	let rejectAttach = true;
+	let loseSession = true;
+	const uploadPath = path.join(tmpHome, 'tiny "file".PNG');
+	fs.writeFileSync(uploadPath, Buffer.from([0, 128, 255]));
 	extWs2.onmessage = ev => {
 		const msg = JSON.parse(ev.data);
 		if (msg.t !== "rpc") return;
@@ -347,6 +352,34 @@ try {
 		} else if (msg.op === "typeSelector") {
 			assert(msg.scroll === false && msg.focus === false, "type must default to scroll:false, focus:false");
 			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { typed: true, tag: "input", length: msg.text.length } } }));
+		} else if (msg.op === "selectOption") {
+			assert(msg.args.selector === "#country" && msg.args.index === 0, "zero index lost in transit");
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { result: { selected: true, index: 0 } } }));
+		} else if (msg.op === "uploadFile") {
+			assert(msg.args.files.length === 2 && msg.args.files.every(f =>
+				f.type === "image/png" && f.name === path.basename(uploadPath) && f.data === "AID/"), "incorrect upload metadata or bytes");
+			assert(!ev.data.includes(tmpHome), "inline payload exposed an absolute path");
+			const result = msg.args.selector === "#strict" ? { fallback: true } : { result: { uploaded: true, count: 2 } };
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result }));
+		} else if (msg.op === "attach" && rejectAttach) {
+			rejectAttach = false;
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: false, error: "debugger busy" }));
+		} else if (msg.op === "send" && msg.method === "Page.captureScreenshot") {
+			if (loseSession) {
+				loseSession = false;
+				extWs2.send(JSON.stringify({ t: "detached", tabId: 44, reason: "target_closed" }));
+				extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: false, error: "Unknown session id SP44.stale" }));
+			} else {
+				extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { data: "AQID" } }));
+			}
+		} else if (msg.op === "send" && msg.method.startsWith("DOM.")) {
+			const results = {
+				"DOM.getDocument": { root: { nodeId: 1 } },
+				"DOM.querySelector": { nodeId: 2 },
+				"DOM.describeNode": { node: { localName: "input", attributes: ["type", "file", "multiple", ""] } },
+				"DOM.setFileInputFiles": {},
+			};
+			extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: results[msg.method] }));
 		} else if (msg.op === "evalTab") {
 			if (msg.expression.includes("CSP_BLOCK")) {
 				extWs2.send(JSON.stringify({ t: "rpcResult", id: msg.id, ok: true, result: { fallback: true, reason: "unsafe-eval blocked" } }));
@@ -387,10 +420,42 @@ try {
 	assert(scriptRpcs.some(r => r.op === "group" && r.tabIds.includes(44)), "scripting-driven tab must be grouped into relay tab group!");
 	assert(!scriptRpcs.some(r => r.op === "ungroup"), "sticky-grouped tab must NOT ungroup after one-shot CLI calls!");
 
+	const beforeInvalid = scriptRpcs.length;
+	const form = (...args) => runBin([...args, "-p", String(PORT)]);
+	await rejects(form("upload", "44", "#f", uploadPath, uploadPath + ".missing"), /not found or unreadable/);
+	await rejects(form("upload", "44", "#f", tmpHome), /not a regular file/);
+	await rejects(form("upload", "44", "#f", "relative"), /absolute file path/);
+	await rejects(form("select", "44", "#country", "--label", "UK", "--index", "2"), /exactly one/);
+	assert(scriptRpcs.length === beforeInvalid, "invalid input must not touch any tab");
+	const input = [
+		["select_option", { selector: "#country", index: 0 }],
+		["upload_file", { selector: "#f", files: [uploadPath, uploadPath] }],
+		["select_option", { selector: "#country", label: "UK", index: 0 }],
+		["upload_file", { selector: "#f", files: [] }],
+	].map(([name, args], id) => JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call",
+		params: { name, arguments: { target: "44", ...args } } })).join("\n") + "\n";
+	const replies = (await runBin(["mcp", "-p", String(PORT)], { input })).trim().split("\n").map(line => JSON.parse(line).result);
+	assert(JSON.parse(replies[0].content[0].text).selected && JSON.parse(replies[1].content[0].text).count === 2, "MCP form actions");
+	assert(replies[2].isError && replies[3].isError, "MCP invalid selections and empty uploads must fail");
+	assert(!scriptRpcs.some(r => r.op === "attach" || r.op === "activateTab"), "form tools must stay silent");
+	console.log("  [ok] CLI preflight, MCP form actions, inline upload bytes and metadata");
+
+	await rejects(form("eval", "44", "CSP_BLOCK"), /debugger busy/);
+	assert(JSON.parse(await form("tabs", "--json")).some(t => t.id === "PAGE44"), "attach failed and tab vanished");
+	assert(JSON.parse(await form("snapshot", "PAGE44")).title === "Silent Snapshot", "snapshot after attach failure");
 	// Strict-CSP eval transparently falls back to chrome.debugger!
 	const cspEval = (await runBin(["eval", "44", "CSP_BLOCK", "-p", String(PORT)])).trim();
 	assert(cspEval === '"debugger-fallback-ok"', `CSP fallback failed: ${cspEval}`);
 	assert(scriptRpcs.some(r => r.op === "attach" && r.tabId === 44), "CSP fallback must attach debugger");
+	const restored = path.join(tmpHome, "recovered.png");
+	await form("screenshot", "44", "-o", restored);
+	assert(fs.readFileSync(restored).toString("hex") === "010203", "retry used stale screenshot");
+	assert(scriptRpcs.filter(r => r.method === "Page.captureScreenshot").length === 2, "capture must retry once");
+	assert(scriptRpcs.filter(r => r.op === "attach").length === 3, "expected fresh attach after lost session");
+	assert(JSON.parse(await form("upload", "44", "#strict", uploadPath, uploadPath)).uploaded, "upload fallback failed");
+	const native = scriptRpcs.find(r => r.method === "DOM.setFileInputFiles");
+	assert(native.params.nodeId === 2 && native.params.files[1] === uploadPath, "CDP fallback lost paths");
+	console.log("  [ok] failed attach recovery, stale screenshot session retry and pre-execution upload fallback");
 	extWs2.close();
 
 	// Reconnect original extWs for MCP / doctor checks below
@@ -433,7 +498,7 @@ try {
 	assert(mcpLines.length === 5, `expected 5 JSON-RPC replies (notification silent), got ${mcpLines.length}`);
 	assert(mcpLines[0].result.serverInfo.name === "t3-relay", "bad MCP initialize");
 	assert(mcpLines[0].result.instructions.includes("relay_doctor"), "MCP initialize should include agent feedback instructions");
-	assert(mcpLines[1].result.tools.length === 12, `expected 12 MCP tools, got ${mcpLines[1].result.tools.length}`);
+	assert(mcpLines[1].result.tools.length === 14, `expected 14 MCP tools, got ${mcpLines[1].result.tools.length}`);
 	assert(JSON.parse(mcpLines[2].result.content[0].text).ready === true, "bad MCP relay_status");
 	assert(mcpLines[3].result.content[0].text === '"title-of-42"', "bad MCP eval_js");
 	assert(mcpLines[4].result.content[0].type === "image" && mcpLines[4].result.content[0].mimeType === "image/png", "bad MCP inline screenshot");
@@ -443,7 +508,7 @@ try {
 	assert(!docRaw.includes(TOKEN), "doctor output MUST NEVER include token");
 	const docJson = JSON.parse(docRaw);
 	assert(docJson.relayStatus === "connected" && docJson.tokenConfigured === true && docJson.eligibleTabs === 2, `bad doctor json: ${docRaw}`);
-	console.log("  [ok] native stdio MCP server (12 tools + instructions) & sanitized `doctor`");
+	console.log("  [ok] native stdio MCP server (14 tools + instructions) & sanitized `doctor`");
 
 	// 11. Abrupt raw TCP disconnect (SIGPIPE immunity)
 	await new Promise(resolve => {
@@ -594,7 +659,7 @@ try {
 	assert(!JSON.stringify(clickRes).includes("SuperSecretPass123!"), "clickInPage leaked password value!");
 	console.log("  [ok] worker-level injected page helpers (CSP probe, no double-exec, password redaction)");
 
-	console.log("\nALL 16 E2E SMOKE CHECKS PASSED!");
+	console.log("\nALL 18 E2E SMOKE CHECKS PASSED!");
 } finally {
 	if (startedDaemon) {
 		try {

@@ -970,7 +970,7 @@ priv fn prepare_background_session(
         )?
     } catch {
         err => {
-            if is_transport_failure(err) { fail err }
+            if is_transport_failure(err) || is_stale_session(err) { fail err }
         },
     }
     if !tab_active {
@@ -985,7 +985,7 @@ priv fn prepare_background_session(
             )?
         } catch {
             err => {
-                if is_transport_failure(err) { fail err }
+                if is_transport_failure(err) || is_stale_session(err) { fail err }
             },
         }
         if settle_frame {
@@ -1005,7 +1005,7 @@ priv fn prepare_background_session(
                 )?
             } catch {
                 err => {
-                    if is_transport_failure(err) { fail err }
+                    if is_transport_failure(err) || is_stale_session(err) { fail err }
                 },
             }
         }
@@ -1164,6 +1164,7 @@ pub fn eval_js(
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
     let tab = resolve_tab(port, target)?
     let conn = CdpConn.connect(port)?
+    defer conn.close()
     let direct_params = std.bytes.Bytes.with_capacity(128 + tab.id.len() + expression.len())
     direct_params.push_str(r#"{"targetId":"#)
     std.json.push_str(mut direct_params, tab.id)
@@ -1172,45 +1173,58 @@ pub fn eval_js(
     direct_params.push_str(r#","awaitPromise":"#)
     direct_params.push_str(if await_promise { "true" } else { "false" })
     direct_params.push_str(r#","wake":true}"#)
-    let direct: Option<str> = try {
+    try {
         let raw = conn.send_command("T3.eval", .None, .Some(finish_json(move direct_params)))?
-        .Some(parse_required_str(raw, "valueJson", "T3.eval")?)
+        return parse_required_str(raw, "valueJson", "T3.eval")?
     } catch {
         err => {
-            if is_fallback_debugger_err(err) {
-                .None
-            } else {
-                conn.close()
-                fail err
-            }
+            if !is_fallback_debugger_err(err) { fail err }
         },
     }
-    if direct is .Some(val) {
-        conn.close()
-        return val
-    }
-
+    // Only retry setup. Once Runtime.evaluate is sent the expression may have
+    // had side effects, even if the session disappears before its reply.
     let sid = try {
-        attach_tab(mut conn, tab.id, true)?
+        prepare_eval_session(mut conn, tab)?
     } catch {
         err => {
-            conn.close()
-            fail err
+            if !is_stale_session(err) { fail err }
+            prepare_eval_session(mut conn, tab)?
         },
     }
-    let out = try {
-        prepare_background_session(mut conn, sid, tab.active, false)?
-        eval_js_on_session(mut conn, sid, expression, await_promise)?
-    } catch {
-        err => {
-            detach_tab(mut conn, sid)
-            conn.close()
-            fail err
-        },
+    defer detach_tab(mut conn, sid)
+    eval_js_on_session(mut conn, sid, expression, await_promise)?
+}
+
+priv fn prepare_eval_session(
+    mut conn: CdpConn, tab: TabEntry,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let sid = attach_tab(mut conn, tab.id, true)?
+    errdefer detach_tab(mut conn, sid)
+    prepare_background_session(mut conn, sid, tab.active, false)?
+    sid
+}
+
+priv fn is_stale_session(err: ClientError) -> bool {
+    let msg = t3_relay.ws.ascii_lower(err.message)
+    err.code != 0 && (msg.contains("unknown session id") || msg.contains("not attached")
+        || msg.contains("session with given id not found") || msg.contains("session closed"))
+}
+
+priv fn capture_once(
+    mut conn: CdpConn, tab: TabEntry, cdp_fmt: str, full_page: bool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let sid = attach_tab(mut conn, tab.id, true)?
+    defer detach_tab(mut conn, sid)
+    prepare_background_session(mut conn, sid, tab.active, true)?
+    let params = std.bytes.Bytes.with_capacity(64)
+    params.push_str(r#"{"format":"#)
+    std.json.push_str(mut params, cdp_fmt)
+    if full_page {
+        params.push_str(r#","captureBeyondViewport":true"#)
     }
-    detach_tab(mut conn, sid)
-    conn.close()
-    out
+    params.push_byte('}')
+    let raw = conn.send_command("Page.captureScreenshot", .Some(sid.clone()), .Some(finish_json(move params)))?
+    parse_required_str(raw, "data", "Page.captureScreenshot")?
 }
 
 /// Captures a screenshot of `target` in `"png"` or `"jpeg"` format and returns `(base64_data, mime_type)`.
@@ -1233,34 +1247,18 @@ pub fn screenshot_base64(
 
     let tab = resolve_tab(port, target)?
     let conn = CdpConn.connect(port)?
-    let sid = try {
-        attach_tab(mut conn, tab.id, true)?
-    } catch {
-        err => {
-            conn.close()
-            fail err
-        },
-    }
+    defer conn.close()
+    // Navigation can invalidate the minted session after attach or during
+    // compositor preparation. Retry this read-only operation once, on the
+    // original target ID even if the active tab or matching title changed.
     let data = try {
-        prepare_background_session(mut conn, sid, tab.active, true)?
-        let params = std.bytes.Bytes.with_capacity(64)
-        params.push_str(r#"{"format":"#)
-        std.json.push_str(mut params, cdp_fmt)
-        if full_page {
-            params.push_str(r#","captureBeyondViewport":true"#)
-        }
-        params.push_byte('}')
-        let raw = conn.send_command("Page.captureScreenshot", .Some(sid.clone()), .Some(finish_json(move params)))?
-        parse_required_str(raw, "data", "Page.captureScreenshot")?
+        capture_once(mut conn, tab, cdp_fmt, full_page)?
     } catch {
         err => {
-            detach_tab(mut conn, sid)
-            conn.close()
-            fail err
+            if !is_stale_session(err) { fail err }
+            capture_once(mut conn, tab, cdp_fmt, full_page)?
         },
     }
-    detach_tab(mut conn, sid)
-    conn.close()
     (data, mime)
 }
 
@@ -1324,14 +1322,16 @@ const SNAPSHOT_JS: str = r##"(() => {
   const nodes = document.querySelectorAll("a[href], button, input, textarea, select, [role='button'], [role='link'], [role='textbox'], [role='checkbox'], [role='radio'], [role='tab'], [contenteditable='true']");
   const elements = [];
   for (const el of nodes) {
-    if (elements.length >= 60) break;
-    if (!visible(el)) continue;
+    const file = el.tagName === "INPUT" && el.type === "file";
+    if (elements.length >= 80) break;
+    if (!file && (elements.length >= 60 || !visible(el))) continue;
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute("role") || "";
     const inputType = tag === "input" ? String(el.type || "").toLowerCase() : "";
-    const safeVal = (inputType === "password" || inputType === "hidden") ? "" : (el.value || "");
+    const safeVal = (file || inputType === "password" || inputType === "hidden") ? "" : (el.value || "");
     const label = clean(el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || safeVal || el.getAttribute("title") || "", 120);
     const entry = { tag, role, text: label, selector: cssSelector(el) };
+    if (file) Object.assign(entry, { accept: el.accept, multiple: el.multiple, hidden: !visible(el) });
     if (tag === "a" && el.href) entry.href = el.href;
     if ((tag === "input" || tag === "button") && el.type) entry.type = el.type;
     elements.push(entry);
@@ -1542,4 +1542,184 @@ pub fn type_selector(
     detach_tab(mut conn, sid)
     conn.close()
     out
+}
+
+/// Native form operations share the same validated arguments for CLI and MCP.
+pub enum FormAction {
+    Value { value: str }
+    Label { label: str }
+    Index { index: u64 }
+    Upload { files: Vec<str> }
+}
+
+const MAX_INLINE_BYTES: u64 = 4_194_304
+
+priv fn upload_mime(name: str) -> str {
+    let parts = t3_relay.ws.ascii_lower(name).split(".")
+    if parts.len() < 2 { return "application/octet-stream" }
+    match parts[parts.len() - 1] {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "webm" => "video/webm",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Validate the entire batch before resolving or waking a tab. Read only from
+/// the descriptor we checked, with a hard cap even if the file grows.
+priv fn prepare_files(files: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { ClientError } {
+    if files.is_empty() { fail ClientError { message: "files must contain at least one path" } }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let remaining = MAX_INLINE_BYTES
+    let inline = true
+    for path in files {
+        if !path.starts_with("/") || path.contains("\0") {
+            fail ClientError { message: "expected an absolute file path" }
+        }
+        try {
+            let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let info = std.sys.Fs.stat_fd(fd)?
+            if info.kind != .File { fail ClientError { message: "not a regular file: $path" } }
+            if info.len > remaining { inline = false }
+            if inline {
+                remaining -= info.len
+                let bytes = std.bytes.Bytes.with_capacity(info.len)
+                if info.len > 0 && std.sys.Fs.read_at(fd, 0, info.len, mut bytes)? != info.len {
+                    fail ClientError { message: "short read for upload file: $path" }
+                }
+                let name = std.path.file_name(path) ?? path
+                if out.len() > 1 { out.push_byte(',') }
+                out.push_str(r#"{"name":"#)
+                std.json.push_str(mut out, name)
+                out.push_str(r#","type":"#)
+                std.json.push_str(mut out, upload_mime(name))
+                out.push_str(r#","data":""#)
+                out.push_str(std.enc.base64_str(bytes.view_of(), .Standard))
+                out.push_str(r#""}"#)
+            }
+        } catch {
+            std.sys.IoError { .. } => fail ClientError { message: "upload file not found or unreadable: $path" },
+            _ => ?,
+        }
+    }
+    if !inline { return .None }
+    out.push_byte(']')
+    .Some(finish_json(move out))
+}
+
+priv fn validate_file_input(raw: str, count: u64) fails { ClientError, std.json.Bad } {
+    let node = std.json.Cursor.new(raw).field("node")?
+    let attrs = node.field("attributes")?
+    let file = false
+    let multiple = false
+    loop {
+        let .Some(key) = attrs.next_elem()? else { break }
+        let attr = key.as_str()?
+        let .Some(value) = attrs.next_elem()? else { break }
+        if attr == "type" { file = t3_relay.ws.ascii_lower(value.as_str()?) == "file" }
+        if attr == "multiple" { multiple = true }
+    }
+    if node.str_or("localName", "")? != "input" || !file {
+        fail ClientError { message: "expected <input type=\"file\">" }
+    }
+    if count > 1 && !multiple { fail ClientError { message: "file input does not allow multiple files" } }
+}
+
+priv fn upload_cdp(
+    mut conn: CdpConn, target_id: str, selector: str, files: Vec<str>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let sid = attach_tab(mut conn, target_id, true)?
+    defer detach_tab(mut conn, sid)
+    let session: Option<str> = .Some(sid.clone())
+    try {
+        let doc = conn.send_command("DOM.getDocument", session, .Some(r#"{"depth":0}"#))?
+        let root = std.json.Cursor.new(doc).field("root")?.field("nodeId")?.as_u64()?
+        let query = std.bytes.Bytes.with_capacity(64 + selector.len())
+        query.push_str("{\"nodeId\":$root,\"selector\":")
+        std.json.push_str(mut query, selector)
+        query.push_byte('}')
+        let found = conn.send_command("DOM.querySelector", session, .Some(finish_json(move query)))?
+        let id = std.json.Cursor.new(found).field("nodeId")?.as_u64()?
+        if id == 0 { fail ClientError { message: "Element not found: $selector" } }
+        let node = conn.send_command("DOM.describeNode", session, .Some("{\"nodeId\":$id}"))?
+        let count = files.len()
+        validate_file_input(node, count)?
+        let params = std.bytes.Bytes.with_capacity(128)
+        params.push_str("{\"nodeId\":$id,\"files\":[")
+        for i in 0..count {
+            if i > 0 { params.push_byte(',') }
+            std.json.push_str(mut params, files[i])
+        }
+        params.push_str("]}")
+        // Chromium's native setter emits input/change. Do not dispatch a second pair.
+        let _ = conn.send_command("DOM.setFileInputFiles", session, .Some(finish_json(move params)))?
+        "{\"uploaded\":true,\"count\":$count}"
+    } catch {
+        std.json.Bad { .. } => fail ClientError { message: "malformed DOM response for file input" },
+        _ => ?,
+    }
+}
+
+/// A select never attaches a debugger. Only an explicit pre-execution fallback
+/// or an oversized upload may send local paths to the browser through CDP.
+pub fn form_action(
+    port: u16, target: str, selector: str, action: FormAction,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let payload: Option<str> = match action {
+        .Upload { files } => prepare_files(files)?,
+        _ => .None,
+    }
+    let tab = resolve_tab(port, target)?
+    let conn = CdpConn.connect(port)?
+    defer conn.close()
+    let args = std.bytes.Bytes.with_capacity(128)
+    args.push_str(r#"{"targetId":"#)
+    std.json.push_str(mut args, tab.id)
+    args.push_str(r#","selector":"#)
+    std.json.push_str(mut args, selector)
+    match action {
+        .Value { value } => {
+            args.push_str(r#","value":"#)
+            std.json.push_str(mut args, value)
+        },
+        .Label { label } => {
+            args.push_str(r#","label":"#)
+            std.json.push_str(mut args, label)
+        },
+        .Index { index } => args.push_str(",\"index\":$index"),
+        .Upload { files } => {
+            let .Some(encoded) = payload else { return upload_cdp(mut conn, tab.id, selector, files)? }
+            args.push_str(r#","files":"#)
+            args.push_str(encoded)
+        },
+    }
+    args.push_byte('}')
+    let method = if action is .Upload { .. } { "T3.uploadFile" } else { "T3.selectOption" }
+    try {
+        let raw = conn.send_command(method, .None, .Some(finish_json(move args)))?
+        extract_result_field(raw, method)?
+    } catch {
+        err => {
+            if is_fallback_debugger_err(err) {
+                if action is .Upload { files } { return upload_cdp(mut conn, tab.id, selector, files)? }
+                fail ClientError { message: "select_option requires extension scripting. Update and reload the extension or check page access." }
+            }
+            fail err
+        },
+    }
 }

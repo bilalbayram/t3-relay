@@ -21,10 +21,12 @@
 ///   t3-relay snapshot <target> [-p PORT]
 ///   t3-relay click <target> <selector> [-p PORT]
 ///   t3-relay type <target> <selector> <text> [--append] [-p PORT]
+///   t3-relay select <target> <selector> (--value VALUE | --label LABEL | --index N) [-p PORT]
+///   t3-relay upload <target> <selector> <absolute-path>... [-p PORT]
 ///   t3-relay mcp [-p PORT]
 namespace t3_relay
 
-pub const VERSION: str = "0.2.4"
+pub const VERSION: str = "0.3.0"
 pub const DEFAULT_GROUP_TITLE: str = "t3"
 pub const DEFAULT_GROUP_COLOR: str = "cyan"
 pub const DEFAULT_ENSURE_WAIT_MS: u64 = 5_000
@@ -81,6 +83,13 @@ pub enum Command {
         focus: bool,
         auto_start: bool,
     }
+    Form {
+        cfg: t3_relay.daemon.StartConfig,
+        target: str,
+        selector: str,
+        action: t3_relay.cdp_client.FormAction,
+        auto_start: bool,
+    }
     Mcp { cfg: t3_relay.daemon.StartConfig, auto_start: bool }
     Help
     Version
@@ -117,6 +126,8 @@ pub fn usage_text() -> str {
       t3-relay snapshot <target> [-p PORT]
       t3-relay click <target> <selector> [-p PORT]
       t3-relay type <target> <selector> <text> [--append] [-p PORT]
+      t3-relay select <target> <selector> (--value VALUE | --label LABEL | --index N) [-p PORT]
+      t3-relay upload <target> <selector> <absolute-path>... [-p PORT]
       t3-relay mcp [-p PORT]
 
     Target Specifier (<target>):
@@ -196,6 +207,8 @@ priv fn is_known_subcommand(s: str) -> bool {
         || s == "screenshot"
         || s == "snapshot"
         || s == "click"
+        || s == "select" || s == "select_option"
+        || s == "upload" || s == "upload_file"
         || s == "type"
         || s == "mcp"
 }
@@ -258,6 +271,7 @@ pub fn parse_args(
     let install_dir: Option<str> = .None
     let out_path: Option<str> = .None
     let positionals: Vec<str> = []
+    let selection: Option<t3_relay.cdp_client.FormAction> = .None
     let after_dd = false
 
     loop (i: u64 = start_idx) {
@@ -276,6 +290,19 @@ pub fn parse_args(
         }
         if arg == "-V" || arg == "--version" {
             return .Version
+        }
+        if (subcmd == "select" || subcmd == "select_option") && (arg == "--value" || arg == "--label" || arg == "--index") {
+            if i + 1 >= args.len { fail ArgError { message: "missing value for $arg" } }
+            if selection.is_some() { fail ArgError { message: "use exactly one of --value, --label or --index" } }
+            let raw = args[i + 1]
+            if arg == "--index" {
+                selection = .Some(.Index { index: parse_u64_arg(raw, "index")? })
+            } else if arg == "--label" {
+                selection = .Some(.Label { label: raw.clone() })
+            } else {
+                selection = .Some(.Value { value: raw.clone() })
+            }
+            continue(i + 2)
         }
         if arg == "-p" || arg == "--port" {
             if i + 1 >= args.len { fail ArgError { message: "missing value for $arg" } }
@@ -521,6 +548,17 @@ pub fn parse_args(
             focus: action_focus,
             auto_start,
         }
+    }
+    if subcmd == "select" || subcmd == "select_option" {
+        if positionals.len() != 2 { fail ArgError { message: "usage: t3-relay select <target> <selector> (--value VALUE | --label LABEL | --index N)" } }
+        let .Some(action) = selection else { fail ArgError { message: "use exactly one of --value, --label or --index" } }
+        return .Form { cfg, target: positionals[0].clone(), selector: positionals[1].clone(), action, auto_start }
+    }
+    if subcmd == "upload" || subcmd == "upload_file" {
+        if positionals.len() < 3 { fail ArgError { message: "usage: t3-relay upload <target> <selector> <absolute-path>..." } }
+        let files: Vec<str> = []
+        for i in 2..positionals.len() { files.push(positionals[i].clone()) }
+        return .Form { cfg, target: positionals[0].clone(), selector: positionals[1].clone(), action: .Upload { files }, auto_start }
     }
     if subcmd == "type" {
         if positionals.len() < 3 { fail ArgError { message: "usage: t3-relay type <target> <selector> <text>" } }
@@ -1125,6 +1163,19 @@ pub fn main() -> u8 needs {
             } catch {
                 t3_relay.cdp_client.ClientError { message } => {
                     eprint_cli_error("click", message)
+                    1
+                },
+            }
+        },
+        .Form { cfg, target, selector, action, auto_start } => {
+            if !auto_ensure_for_cli(cfg, auto_start) { return 1 }
+            try {
+                let res = t3_relay.cdp_client.form_action(cfg.port, target, selector, action)?
+                std.sys.Stdio.write_out("$res\n") ?? ()
+                0
+            } catch {
+                t3_relay.cdp_client.ClientError { message } => {
+                    eprint_cli_error(if action is .Upload { .. } { "upload" } else { "select" }, message)
                     1
                 },
             }

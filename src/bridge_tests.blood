@@ -341,7 +341,7 @@ test "puppeteer auto-attach hierarchy: tab -> page pseudo-session emits attached
             h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$id,\"ok\":false,\"error\":\"DevTools open\"}")
         }
     }
-    // Find minted ST10.* tab pseudo-session and verify tab 11 was retracted.
+    // Find minted ST10.* tab pseudo-session and verify tab 11 remains discoverable.
     let .Some(msgs) = h.cdp_messages.get_view(conn) else { assert false; return }
     let tab_session = ""
     let saw_reply_2 = false
@@ -355,7 +355,8 @@ test "puppeteer auto-attach hierarchy: tab -> page pseudo-session emits attached
         }
     }
     assert saw_reply_2
-    assert saw_destroyed_11
+    assert !saw_destroyed_11
+    assert h.bridge.eligible_tab_count() == 2
     assert tab_session.starts_with("ST10.")
 
     // Now send Target.setAutoAttach on the tab pseudo-session -> must emit SP10.* BEFORE id:3 reply!
@@ -1146,4 +1147,32 @@ test "late GroupBatch ACK after raw client disconnect immediately ungroups and r
     h.bridge.cdp_closed(c2, h.now_ms, mut a_close2)
     h.drain(move a_close2)
     assert h.rpcs_of("ungroup").len() == 2
+}
+
+test "failed attach and debugger detach keep live tabs discoverable and retryable" {
+    let h = Harness.new(.None)
+    h.connect_ext(1, "[${tab_json(44, "https://strict.example/", false, -1)}]")
+    let conn = h.connect_cdp()
+    h.send_cdp(conn, r#"{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true}}"#)
+    h.send_cdp(conn, r#"{"id":2,"method":"Target.attachToTarget","params":{"targetId":"PAGE44"}}"#)
+    let rpc = h.rpcs_of("attach")[0].clone()
+    let id = std.json.Cursor.new(rpc).field("id")?.as_u64()?
+    let _ = h.acked_rpcs.insert(id)
+    h.send_ext(1, "{\"t\":\"rpcResult\",\"id\":$id,\"ok\":false,\"error\":\"debugger busy\"}")
+    assert h.bridge.eligible_tab_count() == 1
+    let sid = h.attach_page(1, conn, 44)
+    assert sid.starts_with("SP44.")
+    h.send_ext(1, r#"{"t":"detached","tabId":44,"reason":"target_closed"}"#)
+    assert h.bridge.eligible_tab_count() == 1
+    let fresh = h.attach_page(1, conn, 44)
+    assert fresh.starts_with("SP44.") && fresh != sid
+    let .Some(msgs) = h.cdp_messages.get_view(conn) else { assert false; return }
+    let cause = false
+    let detached = false
+    for m in msgs.view_of() {
+        if m.contains("debugger busy") { cause = true }
+        if m.contains("Target.detachedFromTarget") && m.contains(sid) { detached = true }
+        assert !m.contains("Target.targetDestroyed")
+    }
+    assert cause && detached
 }
